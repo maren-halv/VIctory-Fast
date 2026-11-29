@@ -132,6 +132,57 @@ struct MouseState {
     wheel_y: i64,
 }
 
+/// `GameInputBatteryStatus` values (`GameInput.h`).
+const BATTERY_UNKNOWN: i32 = -1;
+const BATTERY_NOT_PRESENT: i32 = 0;
+const BATTERY_DISCHARGING: i32 = 1;
+#[allow(dead_code)]
+const BATTERY_IDLE: i32 = 2;
+#[allow(dead_code)]
+const BATTERY_CHARGING: i32 = 3;
+
+/// `GameInputBatteryState` (`GameInput.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BatteryState {
+    charge_rate: f32,
+    max_charge_rate: f32,
+    remaining_capacity: f32,
+    full_charge_capacity: f32,
+    status: i32,
+}
+
+impl BatteryState {
+    /// Wired / mains-powered device (no battery; 1.0 capacities avoid 0/0 NaNs).
+    const WIRED: BatteryState = BatteryState {
+        charge_rate: 0.0,
+        max_charge_rate: 0.0,
+        remaining_capacity: 1.0,
+        full_charge_capacity: 1.0,
+        status: BATTERY_NOT_PRESENT,
+    };
+
+    #[cfg(windows)]
+    const UNKNOWN: BatteryState = BatteryState {
+        charge_rate: 0.0,
+        max_charge_rate: 0.0,
+        remaining_capacity: 0.0,
+        full_charge_capacity: 0.0,
+        status: BATTERY_UNKNOWN,
+    };
+}
+
+/// `GameInputHapticFeedbackParams` (`GameInput.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HapticFeedbackParams {
+    waveform_index: u32,
+    duration: u64,
+    intensity: f32,
+    play_count: u32,
+    repeat_delay: u64,
+}
+
 const _: () = assert!(
     size_of::<KeyState>() == 12
         && size_of::<PadState>() == 28
@@ -142,6 +193,15 @@ const _: () = assert!(
         && std::mem::offset_of!(MouseState, position_y) == 16
         && std::mem::offset_of!(MouseState, wheel_x) == 24
         && std::mem::offset_of!(MouseState, wheel_y) == 32
+        && size_of::<BatteryState>() == 20
+        && align_of::<BatteryState>() == 4
+        && std::mem::offset_of!(BatteryState, status) == 16
+        && size_of::<HapticFeedbackParams>() == 32
+        && align_of::<HapticFeedbackParams>() == 8
+        && std::mem::offset_of!(HapticFeedbackParams, duration) == 8
+        && std::mem::offset_of!(HapticFeedbackParams, intensity) == 16
+        && std::mem::offset_of!(HapticFeedbackParams, play_count) == 20
+        && std::mem::offset_of!(HapticFeedbackParams, repeat_delay) == 24
 );
 
 /// Host input, or a fake in tests.
@@ -158,6 +218,45 @@ trait Source: Send {
     fn mouse(&mut self) -> Option<MouseState>;
     /// Motor levels (`0.0..=1.0`): `[low, high, left_trigger, right_trigger]`.
     fn rumble(&mut self, slot: usize, motors: [f32; 4]);
+    /// Current battery state for host pad `slot`, or `None` when unavailable.
+    fn battery_state(&mut self, _slot: usize) -> Option<BatteryState> {
+        None
+    }
+    /// Creates a force-feedback effect on host pad `slot` (`IGameInputDevice` slot `0x30`).
+    fn create_force_feedback_effect(
+        &mut self,
+        _slot: usize,
+        _motor_index: u32,
+        _params: *const c_void,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(std::ptr::null_mut()) };
+        }
+        E_NOTIMPL
+    }
+    /// Whether force-feedback motor `motor_index` on host pad `slot` is powered on (`0x38`).
+    fn is_force_feedback_motor_powered_on(&mut self, _slot: usize, _motor_index: u32) -> bool {
+        false
+    }
+    /// Sets master gain on force-feedback motor `motor_index` of host pad `slot` (`0x40`).
+    fn set_force_feedback_motor_gain(
+        &mut self,
+        _slot: usize,
+        _motor_index: u32,
+        _master_gain: f32,
+    ) {
+    }
+    /// Sets haptic motor state on host pad `slot` (`0x48`).
+    fn set_haptic_motor_state(
+        &mut self,
+        _slot: usize,
+        _motor_index: u32,
+        _params: Option<HapticFeedbackParams>,
+    ) -> HRESULT {
+        E_NOTIMPL
+    }
 }
 
 fn fallback_with(on: impl Fn(u8) -> f32) -> PadState {
@@ -263,14 +362,23 @@ struct DeviceInfo {
     capabilities: u32,
     supported_input: u32,
     rumble_motors: u32,
-    /// Counts and optional detail pointers.
-    rest: [u64; 26],
+    /// Report, controller, and touch counts (`0x70..0x90`).
+    counts_0: [u32; 8],
+    force_feedback_motor_count: u32,
+    haptic_feedback_motor_count: u32,
+    /// String count and descriptor size (`0x98..0xa0`).
+    counts_1: [u32; 2],
+    /// Optional detail pointers (`0xa0..0x140`).
+    ptrs: [u64; 20],
 }
 
 const _: () = assert!(
-    std::mem::offset_of!(DeviceInfo, id) == 0x20
+    size_of::<DeviceInfo>() == 0x140
+        && std::mem::offset_of!(DeviceInfo, id) == 0x20
         && std::mem::offset_of!(DeviceInfo, supported_input) == 0x68
         && std::mem::offset_of!(DeviceInfo, rumble_motors) == 0x6c
+        && std::mem::offset_of!(DeviceInfo, force_feedback_motor_count) == 0x90
+        && std::mem::offset_of!(DeviceInfo, haptic_feedback_motor_count) == 0x94
 );
 
 fn kind(index: usize) -> u32 {
@@ -1308,6 +1416,167 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
+fn device_is_pad(device: &Device) -> bool {
+    device.index < PADS || (device.hub().one_pad && device.index == FALLBACK)
+}
+
+extern "system" fn get_battery_state(this: *const Device, out: *mut BatteryState) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    let state = if !device_is_pad(device) {
+        BatteryState::WIRED
+    } else {
+        let mut poller = lock(&device.hub().poller);
+        if device.hub().one_pad {
+            (0..PADS)
+                .find(|&slot| poller.source.pad(slot).is_some())
+                .and_then(|slot| poller.source.battery_state(slot))
+                .unwrap_or(BatteryState::WIRED)
+        } else {
+            poller
+                .source
+                .battery_state(device.index)
+                .unwrap_or(BatteryState::WIRED)
+        }
+    };
+    // SAFETY: checked non-null; the title passes room for `GameInputBatteryState`.
+    unsafe { out.write(state) };
+}
+
+extern "system" fn create_force_feedback_effect(
+    this: *const Device,
+    motor_index: u32,
+    params: *const c_void,
+    effect: *mut *mut c_void,
+) -> HRESULT {
+    let fail_effect = |hr: HRESULT| -> HRESULT {
+        if !effect.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { effect.write(std::ptr::null_mut()) };
+        }
+        hr
+    };
+    if params.is_null() || effect.is_null() {
+        return fail_effect(E_INVALIDARG);
+    }
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return fail_effect(E_NOTIMPL);
+    }
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        let Some(slot) = (0..PADS).find(|&s| poller.source.pad(s).is_some()) else {
+            return fail_effect(E_NOTIMPL);
+        };
+        poller
+            .source
+            .create_force_feedback_effect(slot, motor_index, params, effect)
+    } else {
+        poller
+            .source
+            .create_force_feedback_effect(device.index, motor_index, params, effect)
+    }
+}
+
+extern "system" fn is_force_feedback_motor_powered_on(
+    this: *const Device,
+    motor_index: u32,
+) -> bool {
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return false;
+    }
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        (0..PADS).any(|slot| {
+            poller.source.pad(slot).is_some()
+                && poller
+                    .source
+                    .is_force_feedback_motor_powered_on(slot, motor_index)
+        })
+    } else {
+        poller
+            .source
+            .is_force_feedback_motor_powered_on(device.index, motor_index)
+    }
+}
+
+extern "system" fn set_force_feedback_motor_gain(
+    this: *const Device,
+    motor_index: u32,
+    master_gain: f32,
+) {
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return;
+    }
+    let gain = clamp_motor(master_gain);
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        for slot in 0..PADS {
+            if poller.source.pad(slot).is_some() {
+                poller
+                    .source
+                    .set_force_feedback_motor_gain(slot, motor_index, gain);
+            }
+        }
+    } else {
+        poller
+            .source
+            .set_force_feedback_motor_gain(device.index, motor_index, gain);
+    }
+}
+
+extern "system" fn set_haptic_motor_state(
+    this: *const Device,
+    motor_index: u32,
+    params: *const HapticFeedbackParams,
+) -> HRESULT {
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return E_NOTIMPL;
+    }
+    let sanitized = if params.is_null() {
+        None
+    } else {
+        // SAFETY: checked non-null; the title passes `GameInputHapticFeedbackParams`.
+        let mut p = unsafe { *params };
+        p.intensity = clamp_motor(p.intensity);
+        Some(p)
+    };
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        let mut any_pad = false;
+        let mut last_err = S_OK;
+        let mut any_ok = false;
+        for slot in 0..PADS {
+            if poller.source.pad(slot).is_some() {
+                any_pad = true;
+                let hr = poller
+                    .source
+                    .set_haptic_motor_state(slot, motor_index, sanitized);
+                if hr == S_OK {
+                    any_ok = true;
+                } else {
+                    last_err = hr;
+                }
+            }
+        }
+        if !any_pad || any_ok { S_OK } else { last_err }
+    } else {
+        poller
+            .source
+            .set_haptic_motor_state(device.index, motor_index, sanitized)
+    }
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1348,27 +1617,27 @@ extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
 }
 
 static DEVICE: Table<21> = Table([
-    no_interface as *const (),        // 0x00
-    add_ref as *const (),             // 0x08 AddRef
-    add_ref as *const (),             // 0x10 Release
-    device_info as *const (),         // 0x18
-    device_status as *const (),       // 0x20
-    unsupported::<0x28> as *const (), // battery
-    unsupported::<0x30> as *const (), // force feedback
-    unsupported::<0x38> as *const (), //
-    unsupported::<0x40> as *const (), //
-    unsupported::<0x48> as *const (), // haptics
-    set_rumble as *const (),          // 0x50
-    unsupported::<0x58> as *const (), // input synchronization
-    unsupported::<0x60> as *const (), //
-    unsupported::<0x68> as *const (), // power off
-    unsupported::<0x70> as *const (), // raw device access
-    unsupported::<0x78> as *const (), //
-    unsupported::<0x80> as *const (), //
-    unsupported::<0x88> as *const (), //
-    unsupported::<0x90> as *const (), //
-    unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
+    no_interface as *const (),                       // 0x00
+    add_ref as *const (),                            // 0x08 AddRef
+    add_ref as *const (),                            // 0x10 Release
+    device_info as *const (),                        // 0x18
+    device_status as *const (),                      // 0x20
+    get_battery_state as *const (),                  // 0x28 GetBatteryState
+    create_force_feedback_effect as *const (),       // 0x30 CreateForceFeedbackEffect
+    is_force_feedback_motor_powered_on as *const (), // 0x38 IsForceFeedbackMotorPoweredOn
+    set_force_feedback_motor_gain as *const (),      // 0x40 SetForceFeedbackMotorGain
+    set_haptic_motor_state as *const (),             // 0x48 SetHapticMotorState
+    set_rumble as *const (),                         // 0x50 SetRumbleState
+    unsupported::<0x58> as *const (),                // input synchronization
+    unsupported::<0x60> as *const (),                //
+    unsupported::<0x68> as *const (),                // power off
+    unsupported::<0x70> as *const (),                // raw device access
+    unsupported::<0x78> as *const (),                //
+    unsupported::<0x80> as *const (),                //
+    unsupported::<0x88> as *const (),                //
+    unsupported::<0x90> as *const (),                //
+    unsupported::<0x98> as *const (),                //
+    unsupported::<0xa0> as *const (),                //
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {
@@ -1508,12 +1777,14 @@ mod host {
         VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
-        XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
-        XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
-        XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
-        XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
-        XInputSetState,
+        BATTERY_DEVTYPE_GAMEPAD, BATTERY_LEVEL_EMPTY, BATTERY_LEVEL_FULL, BATTERY_LEVEL_LOW,
+        BATTERY_LEVEL_MEDIUM, BATTERY_TYPE_ALKALINE, BATTERY_TYPE_NIMH, BATTERY_TYPE_WIRED,
+        XINPUT_BATTERY_INFORMATION, XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B,
+        XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT,
+        XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER,
+        XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB,
+        XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION,
+        XInputGetBatteryInformation, XInputGetState, XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
@@ -1814,6 +2085,61 @@ mod host {
         unsafe { f(device) }
     }
 
+    unsafe fn device_get_battery_state(device: *mut c_void, out: *mut BatteryState) {
+        type Fn = unsafe extern "system" fn(*mut c_void, *mut BatteryState);
+        let f: Fn = unsafe { vtable_fn(device, 5) };
+        unsafe { f(device, out) };
+    }
+
+    unsafe fn device_create_force_feedback_effect(
+        device: *mut c_void,
+        motor_index: u32,
+        params: *const c_void,
+        effect: *mut *mut c_void,
+    ) -> HRESULT {
+        type Fn = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        let f: Fn = unsafe { vtable_fn(device, 6) };
+        unsafe { f(device, motor_index, params, effect) }
+    }
+
+    unsafe fn device_is_force_feedback_motor_powered_on(
+        device: *mut c_void,
+        motor_index: u32,
+    ) -> bool {
+        type Fn = unsafe extern "system" fn(*mut c_void, u32) -> bool;
+        let f: Fn = unsafe { vtable_fn(device, 7) };
+        unsafe { f(device, motor_index) }
+    }
+
+    unsafe fn device_set_force_feedback_motor_gain(
+        device: *mut c_void,
+        motor_index: u32,
+        master_gain: f32,
+    ) {
+        type Fn = unsafe extern "system" fn(*mut c_void, u32, f32);
+        let f: Fn = unsafe { vtable_fn(device, 8) };
+        unsafe { f(device, motor_index, master_gain) };
+    }
+
+    unsafe fn device_set_haptic_motor_state(
+        device: *mut c_void,
+        motor_index: u32,
+        params: *const HapticFeedbackParams,
+    ) -> HRESULT {
+        type Fn = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const HapticFeedbackParams,
+        ) -> HRESULT;
+        let f: Fn = unsafe { vtable_fn(device, 9) };
+        unsafe { f(device, motor_index, params) }
+    }
+
     unsafe fn device_set_rumble(device: *mut c_void, params: *const [f32; 4]) {
         type Fn = unsafe extern "system" fn(*mut c_void, *const [f32; 4]);
         let f: Fn = unsafe { vtable_fn(device, 10) };
@@ -1906,6 +2232,7 @@ mod host {
         pads: *mut NativePads,
         last_mouse: MouseState,
         vk_buf: Vec<u8>,
+        haptic_rumble: [[f32; 4]; PADS],
     }
 
     // SAFETY: `IGameInput` and `IGameInputDevice` are free-threaded COM objects,
@@ -1959,12 +2286,21 @@ mod host {
                 pads,
                 last_mouse: MouseState::default(),
                 vk_buf: Vec::new(),
+                haptic_rumble: [[0.0; 4]; PADS],
             })
         }
 
         fn pads(&self) -> &NativePads {
             // SAFETY: allocated in `try_new` and freed only in `Drop`.
             unsafe { &*self.pads }
+        }
+
+        fn clone_device_ref(&self, slot: usize) -> Option<ComPtr> {
+            let slots = lock(&self.pads().slots);
+            let entry = slots.get(slot)?.as_ref()?;
+            // SAFETY: `entry.device` is live while `slots` is held.
+            unsafe { com_add_ref(entry.device) };
+            Some(ComPtr(entry.device))
         }
     }
 
@@ -2104,25 +2440,99 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, motors: [f32; 4]) {
-            let device = {
-                let slots = lock(&self.pads().slots);
-                let Some(entry) = slots[slot].as_ref() else {
-                    return;
-                };
-                // SAFETY: `entry.device` is live while `slots` is held.
-                unsafe { com_add_ref(entry.device) };
-                entry.device
+            let Some(device) = self.clone_device_ref(slot) else {
+                return;
             };
             let params = if motors == [0.0; 4] {
                 std::ptr::null()
             } else {
                 &motors as *const [f32; 4]
             };
-            // SAFETY: we own a COM ref to `device`; `params` is null or valid 4 floats.
-            unsafe {
-                device_set_rumble(device, params);
-                com_release(device);
+            // SAFETY: `device` is an owned COM ref; `params` is null or valid 4 floats.
+            unsafe { device_set_rumble(device.as_ptr(), params) };
+        }
+
+        fn battery_state(&mut self, slot: usize) -> Option<BatteryState> {
+            let device = self.clone_device_ref(slot)?;
+            let mut state = BatteryState::UNKNOWN;
+            // SAFETY: `device` is an owned COM ref; `state` is valid writable storage.
+            unsafe { device_get_battery_state(device.as_ptr(), &mut state) };
+            Some(state)
+        }
+
+        fn create_force_feedback_effect(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let Some(device) = self.clone_device_ref(slot) else {
+                if !out.is_null() {
+                    // SAFETY: checked non-null.
+                    unsafe { out.write(std::ptr::null_mut()) };
+                }
+                return DEVICE_DISCONNECTED;
+            };
+            // SAFETY: `device` is an owned COM ref; `params` and `out` validated by caller.
+            unsafe { device_create_force_feedback_effect(device.as_ptr(), motor_index, params, out) }
+        }
+
+        fn is_force_feedback_motor_powered_on(&mut self, slot: usize, motor_index: u32) -> bool {
+            let Some(device) = self.clone_device_ref(slot) else {
+                return false;
+            };
+            // SAFETY: `device` is an owned COM ref.
+            unsafe { device_is_force_feedback_motor_powered_on(device.as_ptr(), motor_index) }
+        }
+
+        fn set_force_feedback_motor_gain(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            master_gain: f32,
+        ) {
+            let Some(device) = self.clone_device_ref(slot) else {
+                return;
+            };
+            // SAFETY: `device` is an owned COM ref.
+            unsafe { device_set_force_feedback_motor_gain(device.as_ptr(), motor_index, master_gain) };
+        }
+
+        fn set_haptic_motor_state(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: Option<HapticFeedbackParams>,
+        ) -> HRESULT {
+            let Some(device) = self.clone_device_ref(slot) else {
+                return DEVICE_DISCONNECTED;
+            };
+            let ptr = match &params {
+                Some(p) => p as *const HapticFeedbackParams,
+                None => std::ptr::null(),
+            };
+            // SAFETY: `device` is an owned COM ref; `ptr` is null or valid params.
+            let hr = unsafe { device_set_haptic_motor_state(device.as_ptr(), motor_index, ptr) };
+            if hr == S_OK {
+                return S_OK;
             }
+            // Standard Xbox controllers expose 4 rumble/impulse-trigger motors rather than
+            // HID haptic waveforms; fall back to the corresponding rumble/trigger motor.
+            if (motor_index as usize) < 4 {
+                self.haptic_rumble[slot][motor_index as usize] =
+                    params.map_or(0.0, |p| clamp_motor(p.intensity));
+                let motors = self.haptic_rumble[slot];
+                let r_ptr = if motors == [0.0; 4] {
+                    std::ptr::null()
+                } else {
+                    &motors as *const [f32; 4]
+                };
+                // SAFETY: `device` is an owned COM ref; `r_ptr` is null or valid 4 floats.
+                unsafe { device_set_rumble(device.as_ptr(), r_ptr) };
+                return S_OK;
+            }
+            hr
         }
     }
 
@@ -2130,11 +2540,35 @@ mod host {
     // XInput + Win32 keyboard/mouse fallback backend
     // -------------------------------------------------------------------------
 
+    pub(super) fn convert_xinput_battery(info: &XINPUT_BATTERY_INFORMATION) -> BatteryState {
+        match info.BatteryType {
+            BATTERY_TYPE_WIRED => BatteryState::WIRED,
+            BATTERY_TYPE_ALKALINE | BATTERY_TYPE_NIMH => {
+                let remaining = match info.BatteryLevel {
+                    BATTERY_LEVEL_EMPTY => 0.0,
+                    BATTERY_LEVEL_LOW => 0.25,
+                    BATTERY_LEVEL_MEDIUM => 0.6,
+                    BATTERY_LEVEL_FULL => 1.0,
+                    _ => 0.5,
+                };
+                BatteryState {
+                    charge_rate: 0.0,
+                    max_charge_rate: 0.0,
+                    remaining_capacity: remaining,
+                    full_charge_capacity: 1.0,
+                    status: BATTERY_DISCHARGING,
+                }
+            }
+            _ => BatteryState::UNKNOWN,
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
         last_mouse: MouseState,
         vk_buf: Vec<u8>,
+        haptic_levels: [[f32; 4]; PADS],
     }
 
     impl Source for Host {
@@ -2219,6 +2653,36 @@ mod host {
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
+        }
+
+        fn battery_state(&mut self, slot: usize) -> Option<BatteryState> {
+            let mut info = XINPUT_BATTERY_INFORMATION::default();
+            // SAFETY: valid output struct for XInput battery query.
+            if unsafe { XInputGetBatteryInformation(slot as u32, BATTERY_DEVTYPE_GAMEPAD, &mut info) }
+                != 0
+            {
+                return None;
+            }
+            Some(convert_xinput_battery(&info))
+        }
+
+        fn set_haptic_motor_state(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: Option<HapticFeedbackParams>,
+        ) -> HRESULT {
+            let Some(level) = self
+                .haptic_levels
+                .get_mut(slot)
+                .and_then(|m| m.get_mut(motor_index as usize))
+            else {
+                return E_INVALIDARG;
+            };
+            *level = params.map_or(0.0, |p| clamp_motor(p.intensity));
+            let motors = self.haptic_levels[slot];
+            self.rumble(slot, motors);
+            S_OK
         }
     }
 
@@ -2361,6 +2825,35 @@ mod host {
         assert!(fallback_src.mouse().is_some());
         fallback_src.rumble(0, [0.0; 4]);
     }
+
+    #[test]
+    fn xinput_battery_maps_wired_wireless_and_unknown_states() {
+        let wired = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: BATTERY_TYPE_WIRED,
+            BatteryLevel: BATTERY_LEVEL_FULL,
+        });
+        assert_eq!(wired, BatteryState::WIRED);
+
+        let low = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: BATTERY_TYPE_ALKALINE,
+            BatteryLevel: BATTERY_LEVEL_LOW,
+        });
+        assert_eq!(low.status, BATTERY_DISCHARGING);
+        assert_eq!((low.remaining_capacity, low.full_charge_capacity), (0.25, 1.0));
+
+        let full = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: BATTERY_TYPE_NIMH,
+            BatteryLevel: BATTERY_LEVEL_FULL,
+        });
+        assert_eq!(full.status, BATTERY_DISCHARGING);
+        assert_eq!((full.remaining_capacity, full.full_charge_capacity), (1.0, 1.0));
+
+        let unknown = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: 0,
+            BatteryLevel: 0,
+        });
+        assert_eq!(unknown, BatteryState::UNKNOWN);
+    }
 }
 
 #[cfg(test)]
@@ -2380,6 +2873,12 @@ mod tests {
         mouse: Option<MouseState>,
         rumble: Vec<(usize, [f32; 4])>,
         rumble_motors: u32,
+        battery: [Option<BatteryState>; PADS],
+        ffb_powered: [bool; PADS],
+        ffb_gains: Vec<(usize, u32, f32)>,
+        ffb_calls: Vec<(usize, u32)>,
+        ffb_create_hr: HRESULT,
+        haptics: Vec<(usize, u32, Option<HapticFeedbackParams>)>,
     }
 
     impl Default for FakeHost {
@@ -2390,6 +2889,12 @@ mod tests {
                 mouse: None,
                 rumble: Vec::new(),
                 rumble_motors: RUMBLE_MOTORS_XINPUT,
+                battery: Default::default(),
+                ffb_powered: Default::default(),
+                ffb_gains: Vec::new(),
+                ffb_calls: Vec::new(),
+                ffb_create_hr: E_NOTIMPL,
+                haptics: Vec::new(),
             }
         }
     }
@@ -2412,6 +2917,52 @@ mod tests {
         }
         fn rumble(&mut self, slot: usize, motors: [f32; 4]) {
             self.0.lock().unwrap().rumble.push((slot, motors));
+        }
+        fn battery_state(&mut self, slot: usize) -> Option<BatteryState> {
+            self.0.lock().unwrap().battery[slot]
+        }
+        fn create_force_feedback_effect(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            _params: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let mut host = self.0.lock().unwrap();
+            host.ffb_calls.push((slot, motor_index));
+            if !out.is_null() {
+                // SAFETY: checked non-null.
+                unsafe { out.write(std::ptr::null_mut()) };
+            }
+            host.ffb_create_hr
+        }
+        fn is_force_feedback_motor_powered_on(&mut self, slot: usize, _motor_index: u32) -> bool {
+            self.0.lock().unwrap().ffb_powered[slot]
+        }
+        fn set_force_feedback_motor_gain(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            master_gain: f32,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .ffb_gains
+                .push((slot, motor_index, master_gain));
+        }
+        fn set_haptic_motor_state(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: Option<HapticFeedbackParams>,
+        ) -> HRESULT {
+            self.0
+                .lock()
+                .unwrap()
+                .haptics
+                .push((slot, motor_index, params));
+            S_OK
         }
     }
 
@@ -3090,5 +3641,171 @@ mod tests {
         assert_eq!(R_SELF_FAIL.load(Ordering::SeqCst), 1);
         poller.join().unwrap();
         releaser.join().unwrap();
+    }
+
+    #[test]
+    fn battery_state_populates_sensible_defaults_and_forwards_with_null_guard() {
+        type GetBattery = extern "system" fn(*const Device, *mut BatteryState);
+
+        let (hub, host) = fake();
+        let pad0 = &hub.devices[0] as *const Device;
+        let kbd = &hub.devices[KEYBOARD] as *const Device;
+        let get_bat = slot::<GetBattery, _>(pad0, 0x28);
+
+        // Null pointer guard does not crash.
+        get_bat(pad0, std::ptr::null_mut());
+
+        // Keyboard reports wired/not-present with initialized capacities (never garbage).
+        let mut state = BatteryState {
+            charge_rate: f32::NAN,
+            max_charge_rate: f32::NAN,
+            remaining_capacity: -99.0,
+            full_charge_capacity: -99.0,
+            status: 0x7FFF,
+        };
+        get_bat(kbd, &mut state);
+        assert_eq!(state, BatteryState::WIRED);
+
+        // Fallback pad without host battery info populates clean wired default.
+        state.status = 0x7FFF;
+        get_bat(pad0, &mut state);
+        assert_eq!(state, BatteryState::WIRED);
+
+        // Host battery state forwards verbatim.
+        let wireless = BatteryState {
+            charge_rate: -0.1,
+            max_charge_rate: 1.0,
+            remaining_capacity: 0.65,
+            full_charge_capacity: 1.0,
+            status: BATTERY_DISCHARGING,
+        };
+        host.lock().unwrap().battery[0] = Some(wireless);
+        get_bat(pad0, &mut state);
+        assert_eq!(state, wireless);
+
+        // one_pad mode forwards from the first connected host pad and falls back to WIRED.
+        let (hub_one, host_one) = fake_with(true);
+        let one = &hub_one.devices[FALLBACK] as *const Device;
+        let get_bat_one = slot::<GetBattery, _>(one, 0x28);
+        get_bat_one(one, &mut state);
+        assert_eq!(state, BatteryState::WIRED);
+
+        host_one.lock().unwrap().pads[2] = Some(PadState::default());
+        host_one.lock().unwrap().battery[2] = Some(wireless);
+        hub_one.poll();
+        get_bat_one(one, &mut state);
+        assert_eq!(state, wireless);
+    }
+
+    #[test]
+    fn force_feedback_and_haptic_vtable_slots_wire_and_forward_cleanly() {
+        type CreateFfb =
+            extern "system" fn(*const Device, u32, *const c_void, *mut *mut c_void) -> HRESULT;
+        type IsFfbPowered = extern "system" fn(*const Device, u32) -> bool;
+        type SetFfbGain = extern "system" fn(*const Device, u32, f32);
+        type SetHaptic =
+            extern "system" fn(*const Device, u32, *const HapticFeedbackParams) -> HRESULT;
+
+        let (hub, host) = fake_with_motors(false, RUMBLE_MOTORS_ALL);
+        let pad1 = &hub.devices[1] as *const Device;
+        let mouse = &hub.devices[MOUSE] as *const Device;
+        assert_eq!(hub.devices[1].info.force_feedback_motor_count, 0);
+
+        let create_ffb = slot::<CreateFfb, _>(pad1, 0x30);
+        let is_powered = slot::<IsFfbPowered, _>(pad1, 0x38);
+        let set_gain = slot::<SetFfbGain, _>(pad1, 0x40);
+        let set_haptic = slot::<SetHaptic, _>(pad1, 0x48);
+
+        // CreateForceFeedbackEffect nulls out pointer on invalid args and unsupported devices.
+        let mut effect = 0x1234usize as *mut c_void;
+        assert_eq!(create_ffb(pad1, 0, std::ptr::null(), &mut effect), E_INVALIDARG);
+        assert!(effect.is_null());
+
+        let dummy_param = 0u64;
+        effect = 0x1234usize as *mut c_void;
+        assert_eq!(
+            create_ffb(mouse, 0, (&raw const dummy_param).cast(), &mut effect),
+            E_NOTIMPL
+        );
+        assert!(effect.is_null());
+
+        effect = 0x1234usize as *mut c_void;
+        assert_eq!(
+            create_ffb(pad1, 0, (&raw const dummy_param).cast(), &mut effect),
+            E_NOTIMPL
+        );
+        assert!(effect.is_null());
+        assert_eq!(host.lock().unwrap().ffb_calls, [(1, 0)]);
+
+        // IsForceFeedbackMotorPoweredOn returns false by default (never truthy E_NOTIMPL) and forwards.
+        assert!(!is_powered(pad1, 0));
+        assert!(!is_powered(mouse, 0));
+        host.lock().unwrap().ffb_powered[1] = true;
+        assert!(is_powered(pad1, 0));
+
+        // SetForceFeedbackMotorGain clamps and forwards.
+        set_gain(pad1, 0, 1.75);
+        set_gain(pad1, 0, f32::NAN);
+        set_gain(mouse, 0, 0.5);
+        assert_eq!(host.lock().unwrap().ffb_gains, [(1, 0, 1.0), (1, 0, 0.0)]);
+
+        // SetHapticMotorState sanitizes intensity, handles null stop, and rejects non-pads.
+        assert_eq!(set_haptic(mouse, 0, std::ptr::null()), E_NOTIMPL);
+        let params = HapticFeedbackParams {
+            waveform_index: 2,
+            duration: 50_000,
+            intensity: 1.5,
+            play_count: 1,
+            repeat_delay: 0,
+        };
+        assert_eq!(set_haptic(pad1, 2, &params), S_OK);
+        assert_eq!(set_haptic(pad1, 2, std::ptr::null()), S_OK);
+        assert_eq!(
+            host.lock().unwrap().haptics,
+            [
+                (
+                    1,
+                    2,
+                    Some(HapticFeedbackParams {
+                        intensity: 1.0,
+                        ..params
+                    })
+                ),
+                (1, 2, None)
+            ]
+        );
+
+        // one_pad mode forwards haptics to all connected host pads and succeeds cleanly when none connected.
+        let (hub_one, host_one) = fake_with_motors(true, RUMBLE_MOTORS_ALL);
+        let one = &hub_one.devices[FALLBACK] as *const Device;
+        let set_haptic_one = slot::<SetHaptic, _>(one, 0x48);
+        assert_eq!(set_haptic_one(one, 3, &params), S_OK);
+        assert!(host_one.lock().unwrap().haptics.is_empty());
+
+        host_one.lock().unwrap().pads[0] = Some(PadState::default());
+        host_one.lock().unwrap().pads[3] = Some(PadState::default());
+        hub_one.poll();
+        assert_eq!(set_haptic_one(one, 3, &params), S_OK);
+        assert_eq!(
+            host_one.lock().unwrap().haptics,
+            [
+                (
+                    0,
+                    3,
+                    Some(HapticFeedbackParams {
+                        intensity: 1.0,
+                        ..params
+                    })
+                ),
+                (
+                    3,
+                    3,
+                    Some(HapticFeedbackParams {
+                        intensity: 1.0,
+                        ..params
+                    })
+                ),
+            ]
+        );
     }
 }

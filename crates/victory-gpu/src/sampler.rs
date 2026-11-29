@@ -82,8 +82,9 @@ impl Fields {
     }
 }
 
-/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
-fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`
+/// (console border modes `6..=8` are rejected by host D3D12).
+pub(crate) fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
     match mode {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -225,5 +226,19 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    #[test]
+    fn console_address_modes_6_to_8_clamp_for_static_and_plain_samplers() {
+        for valid in 1..=5 {
+            assert_eq!(address_mode(valid), D3D12_TEXTURE_ADDRESS_MODE(valid as i32));
+        }
+        for console_only in [0, 6, 7, 8, 99] {
+            assert_eq!(
+                address_mode(console_only),
+                D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                "mode {console_only} must clamp"
+            );
+        }
     }
 }

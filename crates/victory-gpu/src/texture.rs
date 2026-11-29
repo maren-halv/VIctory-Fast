@@ -125,8 +125,11 @@ pub(crate) struct Staging {
 struct Last {
     hash: Option<Digest>,
     asked: u64,
-    /// The frame a partly mapped texture was last read in.
+    /// The frame a partly mapped texture was last read in, and the remap /
+    /// page-write epochs at that read so incoming pages wake it immediately.
     partial: Option<u64>,
+    partial_changes: u64,
+    partial_page_writes: u64,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -140,6 +143,31 @@ struct Last {
     /// Whether the full tiled upload buffer has been populated at least once
     /// (`gpu_detile` mode).
     gpu_seeded: bool,
+}
+
+/// Maximum frames between partial-mapping retries when no remap or page-write
+/// event has fired since the last check (cut from 30 -> 4 frames).
+const PARTIAL_REFRESH_FRAMES: u64 = 4;
+
+#[inline]
+fn skip_partial_refresh(
+    exact: bool,
+    last_partial: Option<u64>,
+    last_changes: u64,
+    last_page_writes: u64,
+    frame: u64,
+    changes: u64,
+    page_writes: u64,
+) -> bool {
+    !exact
+        && changes == last_changes
+        && page_writes == last_page_writes
+        && last_partial.is_some_and(|at| frame < at + PARTIAL_REFRESH_FRAMES)
+}
+
+#[inline]
+fn staging_covers(staged_first: u32, staged_serial: u64, copy_base: u32, copy_serial: u64, first: u32) -> bool {
+    staged_first <= first.max(copy_base) && staged_serial == copy_serial
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1068,6 +1096,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         && let Some(tiled) = copy.tiled.as_ref()
     {
         tiled.touch(now);
+        tiled.note_descriptor_lod(first);
         crate::tiles::register_candidate(copy.serial, &copy, staging.memory as u64, resource as usize);
         if first < tiled.demote_floor() && tiled.promote_to(first) {
             copy.invalidate_hashed_frame();
@@ -2113,14 +2142,23 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            let changes = crate::watch::changes();
+            let page_writes = crate::descriptor::host::PAGE_WRITES[0].load(Ordering::Relaxed);
+            if skip_partial_refresh(
+                exact,
+                last.partial,
+                last.partial_changes,
+                last.partial_page_writes,
+                frame,
+                changes,
+                page_writes,
+            ) {
                 return 0;
             }
             last.partial = Some(frame);
+            last.partial_changes = changes;
+            last.partial_page_writes = page_writes;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -2614,6 +2652,27 @@ pub(crate) fn is_staged(resource: This) -> bool {
     }
     let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+}
+
+/// Whether `resource` has a staging buffer that holds its host copy's
+/// levels from `first` on and was made for the copy it has now: what
+/// [`staging`] asks before it takes a buffer as it is. A table draw's buffer
+/// begins at the first level of that draw's view, so a buffer there does not
+/// say the larger levels another view shows were ever filled.
+pub(crate) fn staged_covers(resource: This, first: u32) -> bool {
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return false;
+    };
+    if STAGING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    if let Some(s) = staging_tls_get(resource as usize) {
+        return staging_covers(s.first, s.serial, copy.base, copy.serial, first);
+    }
+    let map = STAGING.read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| staging_covers(s.first, s.serial, copy.base, copy.serial, first))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
@@ -3815,6 +3874,38 @@ mod allocation_costs {
         seen.dedup();
         assert_eq!(seen.len(), n);
         assert_eq!(digest(&text), digest(&text.clone()));
+    }
+
+    #[test]
+    fn staged_covers_rejects_stale_serials_and_higher_mip_only_buffers() {
+        use super::staging_covers;
+        // Exact match and broader staging buffer (lower first mip) cover the view.
+        assert!(staging_covers(0, 7, 0, 7, 0));
+        assert!(staging_covers(0, 7, 0, 7, 3));
+        assert!(staging_covers(2, 7, 0, 7, 2));
+        assert!(staging_covers(2, 7, 2, 7, 0)); // clamped by copy.base = 2
+        // Higher-first-mip-only staging buffer does NOT cover finer mip 0 or 1.
+        assert!(!staging_covers(3, 7, 0, 7, 0));
+        assert!(!staging_covers(3, 7, 0, 7, 2));
+        assert!(!staging_covers(3, 7, 1, 7, 0));
+        // Stale serial from an older host copy is always rejected.
+        assert!(!staging_covers(0, 6, 0, 7, 0));
+        assert!(!staging_covers(0, 8, 0, 7, 4));
+    }
+
+    #[test]
+    fn partial_refresh_bounds_blind_spot_and_wakes_on_remap_or_page_write() {
+        use super::{PARTIAL_REFRESH_FRAMES, skip_partial_refresh};
+        assert!(PARTIAL_REFRESH_FRAMES <= 4);
+        // First read never skips; within 4 frames with no events skips; at +4 retries.
+        assert!(!skip_partial_refresh(false, None, 10, 20, 100, 10, 20));
+        assert!(skip_partial_refresh(false, Some(100), 10, 20, 100, 10, 20));
+        assert!(skip_partial_refresh(false, Some(100), 10, 20, 103, 10, 20));
+        assert!(!skip_partial_refresh(false, Some(100), 10, 20, 104, 10, 20));
+        // Exact bake refresh, REMAPPED (`changes`), or PAGE_WRITTEN wake immediately.
+        assert!(!skip_partial_refresh(true, Some(100), 10, 20, 100, 10, 20));
+        assert!(!skip_partial_refresh(false, Some(100), 10, 20, 101, 11, 20));
+        assert!(!skip_partial_refresh(false, Some(100), 10, 20, 101, 10, 21));
     }
 
     /// What a texture met for the first time costs, by step, in

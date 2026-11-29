@@ -960,4 +960,190 @@ mod tests {
             "{err}"
         );
     }
+
+    /// Full-corpus offline BVH -> DXR audit across ALL BVH shaders in a shader archive.
+    /// Run with:
+    /// `VICTORY_AUDIT_RPF=<path-to-shader-archive> VICTORY_NATIVE_RT=1 cargo test --release -j 4 -p victory --bin victory bvh_corpus_audit_shaders_rpf -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bvh_corpus_audit_shaders_rpf() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use victory_shader::emit::{self, validator::Validator};
+        use victory_shader::{Container, FourCC, native_programs, resource, structure};
+
+        let rpf_path = std::env::var("VICTORY_AUDIT_RPF")
+            .expect("set VICTORY_AUDIT_RPF to the local shader archive path");
+        let data = std::fs::read(&rpf_path).expect("read shader archive");
+        let jobs = crate::shader::sources(&data);
+        eprintln!("AUDIT: scanning {} shader records in {rpf_path}", jobs.len());
+
+        // Set RDNA wave32 + raw_views host settings matching RX 9070 XT.
+        emit::set_host_max_wave(32);
+        emit::set_host_rdna(true);
+        emit::set_raw_views(1 << 21);
+        let dll = Validator::default_path();
+
+        let seen = Mutex::new(std::collections::HashSet::<blake3::Hash>::new());
+        let next = AtomicUsize::new(0);
+        let bvh_count = AtomicUsize::new(0);
+        let lifted_shaders = AtomicUsize::new(0);
+        let partial_shaders = AtomicUsize::new(0);
+        let unlifted_shaders = AtomicUsize::new(0);
+        let lifted_fail = AtomicUsize::new(0);
+        let unlifted_fail = AtomicUsize::new(0);
+        let anomaly_count = AtomicUsize::new(0);
+        let reports = Mutex::new(Vec::<String>::new());
+
+        let threads = 8usize;
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| {
+                    let mut validator = Validator::load(dll.as_deref()).ok();
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Some(bytes) = job.bytes() else { continue };
+                        let Ok(container) = Container::parse(&bytes) else { continue };
+                        let Some(dxil) = container
+                            .part(FourCC::DXIL)
+                            .or(container.part(FourCC::ACCC))
+                            .map(|p| p.data)
+                        else {
+                            continue;
+                        };
+                        let code_hash = blake3::hash(dxil);
+                        if !seen.lock().unwrap().insert(code_hash) {
+                            continue;
+                        }
+                        let Ok(progs) = native_programs(dxil) else { continue };
+                        for np in progs {
+                            // Fast pre-filter: only inspect shaders containing `image_bvh*` instructions.
+                            let has_bvh = victory_shader::gfx10::decode(&np.code).is_ok_and(|insts| {
+                                insts
+                                    .iter()
+                                    .any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
+                            });
+                            if !has_bvh {
+                                continue;
+                            }
+                            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                            bvh_count.fetch_add(1, Ordering::Relaxed);
+                            let Ok(program) = victory_shader::spill::build(&np) else {
+                                reports.lock().unwrap().push(format!("ERR spill {hash} {}", job.label()));
+                                unlifted_fail.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let Ok(st) = structure::structure(&program) else {
+                                reports.lock().unwrap().push(format!("ERR structure {hash} {}", job.label()));
+                                unlifted_fail.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let Ok(res) = resource::track(&program, &np.layout, np.stage, Some(&st)) else {
+                                reports.lock().unwrap().push(format!("ERR resource {hash} {}", job.label()));
+                                unlifted_fail.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+
+                            let audit = emit::audit_bvh_program(&program, &st, &res);
+                            let is_lifted = !audit.loops.is_empty();
+                            if !is_lifted {
+                                unlifted_shaders.fetch_add(1, Ordering::Relaxed);
+                            } else if audit.unlifted_bvh_sites > 0 {
+                                partial_shaders.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                lifted_shaders.fetch_add(1, Ordering::Relaxed);
+                            }
+
+                            // Emit & validate REAL Native RT RayQuery DXIL via `emit::translate(&bytes)`.
+                            let emit_status = match emit::with_shader_id(&hash, || emit::translate(&bytes)) {
+                                Ok(mut hs) => {
+                                    let has_rt11 = Container::parse(&hs.dxil)
+                                        .ok()
+                                        .and_then(|c| {
+                                            let b = c.part(FourCC::SFI0)?.data.get(..8)?;
+                                            Some(u64::from_le_bytes(b.try_into().unwrap()))
+                                        })
+                                        .is_some_and(|f| (f & 0x10_0000) != 0);
+                                    if let Some(v) = validator.as_mut() {
+                                        match v.validate(&mut hs.dxil) {
+                                            Ok(()) => format!("DXIL_OK(rt11={has_rt11},bytes={})", hs.dxil.len()),
+                                            Err(e) => {
+                                                if is_lifted {
+                                                    lifted_fail.fetch_add(1, Ordering::Relaxed);
+                                                } else {
+                                                    unlifted_fail.fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                format!("DXIL_INVALID({e})")
+                                            }
+                                        }
+                                    } else {
+                                        format!("EMIT_OK(rt11={has_rt11})")
+                                    }
+                                }
+                                Err(e) => {
+                                    if is_lifted {
+                                        lifted_fail.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        unlifted_fail.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    format!("EMIT_ERR({e})")
+                                }
+                            };
+
+                            let mut line = format!(
+                                "BVH #{hash} {:?} {} | bvh={} lifted={} unlifted_sites={} | {emit_status}",
+                                np.stage,
+                                job.label(),
+                                audit.bvh_insts,
+                                audit.loops.len(),
+                                audit.unlifted_bvh_sites,
+                            );
+                            for (li, l) in audit.loops.iter().enumerate() {
+                                line.push_str(&format!(
+                                    "\n    L[{li}] blk={} {} tmin={} flags={} mask={} act={} out={} (z={} cp={} sv={}) meta={}/{} dn={}",
+                                    l.entry_block,
+                                    l.kind,
+                                    u8::from(l.t_min_some),
+                                    l.ray_flags,
+                                    l.instance_mask,
+                                    u8::from(l.active_ray),
+                                    l.outputs_total,
+                                    l.zero_outputs,
+                                    l.copy_outputs,
+                                    l.state_var_outputs,
+                                    l.cand_meta,
+                                    l.comm_meta,
+                                    l.direct_normals,
+                                ));
+                                for an in &l.anomalies {
+                                    if !an.contains("info:") {
+                                        anomaly_count.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    line.push_str(&format!("\n      ANOMALY: {an}"));
+                                }
+                            }
+                            reports.lock().unwrap().push(line);
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut reps = reports.into_inner().unwrap();
+        reps.sort();
+        for r in &reps {
+            println!("{r}");
+        }
+        println!(
+            "\n=== BVH CORPUS SUMMARY: total_bvh={} fully_lifted={} partial={} unlifted={} lifted_dxil_fail={} unlifted_preexisting_err={} anomalies={} ===",
+            bvh_count.load(Ordering::Relaxed),
+            lifted_shaders.load(Ordering::Relaxed),
+            partial_shaders.load(Ordering::Relaxed),
+            unlifted_shaders.load(Ordering::Relaxed),
+            lifted_fail.load(Ordering::Relaxed),
+            unlifted_fail.load(Ordering::Relaxed),
+            anomaly_count.load(Ordering::Relaxed),
+        );
+        assert_eq!(lifted_fail.load(Ordering::Relaxed), 0, "lifted DXIL/emit failures found in BVH corpus");
+        assert_eq!(anomaly_count.load(Ordering::Relaxed), 0, "structural anomalies found in BVH corpus");
+    }
 }

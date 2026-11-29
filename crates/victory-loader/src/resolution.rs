@@ -78,15 +78,40 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim().parse::<f32>().ok().filter(|s| (0.5..=1.0).contains(s))
 }
 
-/// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
-/// S). Crashed at 0.5 (run res-6); see the module's notes.
+/// Minimum safe FidelityFX render scale (`2/3`, matching Series S native FFX).
+/// Values below this (notably `0.5` on Series S, run res-6) make FidelityFX's
+/// jitter phase count return `0`, causing an integer divide-by-zero at `+0x28f03e8`.
+pub const MIN_FFX_SCALE: f32 = 2.0 / 3.0;
+
+/// Parses `VICTORY_FFX_SCALE=<s>` (`0.5` to `1.0`), clamping below
+/// [`MIN_FFX_SCALE`] so FidelityFX's jitter phase count cannot become `0` and
+/// divide by zero at `+0x28f03e8`.
+pub fn parse_ffx_scale(spec: &str) -> Option<f32> {
+    parse_render_scale(spec).map(|s| s.max(MIN_FFX_SCALE))
+}
+
+/// `VICTORY_FFX_SCALE=<s>`, `MIN_FFX_SCALE` (~0.667) to `1.0`: FidelityFX's
+/// render scale (Series S). Requests in `0.5..MIN_FFX_SCALE` clamp up to
+/// [`MIN_FFX_SCALE`] with a warning to prevent the `+0x28f03e8` div-by-zero.
 pub fn asked_ffx_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
-    let scale = parse_render_scale(&spec);
-    if scale.is_none() {
-        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0");
+    let raw = parse_render_scale(&spec);
+    let Some(raw) = raw else {
+        eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0 (clamped to >= {MIN_FFX_SCALE:.4})");
+        return None;
+    };
+    let clamped = raw.max(MIN_FFX_SCALE);
+    if clamped > raw {
+        tracing::warn!(
+            requested = raw,
+            clamped,
+            "resolution: VICTORY_FFX_SCALE clamped up to Series S safe floor (2/3) to prevent FidelityFX jitter phase div-by-zero at +0x28f03e8"
+        );
+        eprintln!(
+            "VIctory: VICTORY_FFX_SCALE={raw} clamped to {clamped:.4} to prevent FidelityFX jitter phase div-by-zero"
+        );
     }
-    scale
+    Some(clamped)
 }
 
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
@@ -223,13 +248,18 @@ pub fn own_scale_code(scale: f32) -> Vec<u8> {
     c
 }
 
-/// What goes at [`FFX_SCALE`] for `scale`: both loads read `scale`, written
-/// into the padding at +0x64.
+/// What goes at [`FFX_SCALE`] for `scale`: both loads read `scale` (clamped to
+/// `[MIN_FFX_SCALE, 1.0]`), written into the padding at +0x64.
 pub fn ffx_scale_code(scale: f32) -> Vec<u8> {
     const LOADS: [usize; 2] = [0x28, 0x32];
     const SLOT: usize = 0x64;
+    let safe_scale = if scale.is_finite() {
+        scale.clamp(MIN_FFX_SCALE, 1.0)
+    } else {
+        MIN_FFX_SCALE
+    };
     let mut c = FFX_SCALE.bytes.to_vec();
-    c[SLOT..SLOT + 4].copy_from_slice(&scale.to_le_bytes());
+    c[SLOT..SLOT + 4].copy_from_slice(&safe_scale.to_le_bytes());
     for l in LOADS {
         c[l + 4..l + 8].copy_from_slice(&((SLOT - (l + 8)) as i32).to_le_bytes());
     }
@@ -249,11 +279,18 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
 /// # Safety
 /// The image is mapped.
 pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
-    if site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+    if base == 0 || site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
         return Patched::Failed("outside the image");
     }
-    // SAFETY: inside the mapped image (checked above).
-    let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
+    let Some(at) = base.checked_add(site.at) else {
+        return Patched::Failed("outside the image");
+    };
+    #[cfg(windows)]
+    if !crate::console_insn::is_readable(at, site.bytes.len()) {
+        return Patched::Failed("not readable in memory");
+    }
+    // SAFETY: inside the mapped, readable image (checked above).
+    let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.bytes.len()) };
     if there == site.bytes { Patched::Done } else { Patched::Differs }
 }
 
@@ -424,7 +461,25 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(place.add(0x106), 4), 0.5f32.to_le_bytes());
             let far = Site { at: 0xffa, what: "test", bytes: OWN_SCALE.bytes };
             assert!(matches!(write(place as usize, 0x1000, &far, &own_scale_code(0.5)), Patched::Failed(_)));
+            assert!(matches!(write(0, 0x1000, &site, &own_scale_code(0.5)), Patched::Failed(_)));
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn ffx_scale_clamps_unsafe_series_s_values_above_div_by_zero_floor() {
+        assert_eq!(parse_ffx_scale("0.5"), Some(MIN_FFX_SCALE));
+        assert_eq!(parse_ffx_scale("0.6"), Some(MIN_FFX_SCALE));
+        assert_eq!(parse_ffx_scale("0.75"), Some(0.75));
+        assert_eq!(parse_ffx_scale("1.0"), Some(1.0));
+        assert_eq!(parse_ffx_scale("0.4"), None);
+        assert_eq!(parse_ffx_scale("NaN"), None);
+        // Direct callers of `ffx_scale_code` also clamp below `MIN_FFX_SCALE` / non-finite.
+        for bad in [0.0f32, 0.5, -1.0, f32::NAN, f32::INFINITY] {
+            let c = ffx_scale_code(bad);
+            assert_eq!(c[0x64..0x68], MIN_FFX_SCALE.to_le_bytes());
+        }
+        let over = ffx_scale_code(1.5);
+        assert_eq!(over[0x64..0x68], 1.0f32.to_le_bytes());
     }
 }

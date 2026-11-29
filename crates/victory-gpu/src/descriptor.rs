@@ -589,6 +589,8 @@ fn scan_heap_parts(
         let mut page_bytes: Vec<u8> = Vec::new();
         let mut changed: Vec<u32> = Vec::new();
         let mut bits: Vec<u64> = Vec::new();
+        let mut scan_runs: Vec<(u32, u32)> = Vec::new();
+        let prefilter_tabled = !samplers && host.copied_waits();
         for &(from, to, check) in batch.chunks(chunk_size).nth(n).unwrap_or_default() {
             let checking = check.then(std::time::Instant::now);
             let slots = changed_slots(from, to, start as usize, step, mirrored_count);
@@ -596,135 +598,154 @@ fn scan_heap_parts(
             // to the range that holds its first byte.
             let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
             let lead = (start + first * step) as usize;
-            let records: &[u8] = if in_place {
-                // Read where they are, each record once, and compared
-                // as it is read (`host::Copied::changes_in_place`).
-                #[cfg(feature = "diagnostics")]
-                let at = std::time::Instant::now();
-                let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                changed.clear();
-                // SAFETY: as below; title memory is read by a copy that
-                // fails where a page is not there.
-                let whole = unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
-                #[cfg(feature = "diagnostics")]
-                {
-                    out.ns[1] += since(at);
+            let total_count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+            if total_count == 0 {
+                if let Some(began) = checking {
+                    crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
                 }
-                // (A run of marked slots is no page; nor does it ask the guards.)
-                if !port || check {
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                }
-                out.bytes += (to - from) as u64;
-                out.looked += count;
-                out.short += u64::from(!whole);
-                // What was read of the changed records is in the records
-                // last seen now.
-                // SAFETY: this part's records alone, which nothing else
-                // writes meanwhile.
-                unsafe { copied.seen(first as u32, count as usize) }
-            } else {
-                // The page's records are read through the kernel, into a
-                // copy: a page the title unmaps meanwhile fails the read
-                // where 2,048 reads in place would fault.
-                #[cfg(feature = "diagnostics")]
-                let at = std::time::Instant::now();
-                page_bytes.resize(to - from, 0);
-                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
-                    continue;
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    out.ns[0] += since(at);
-                }
-                // (A run of marked slots is no page; nor does it ask the guards.)
-                if !port || check {
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                }
-                out.bytes += (to - from) as u64;
-                let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
-                    continue;
-                };
-                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                out.looked += count;
-                // Only the records that are not the ones last seen
-                // there (`host::Copied::changes`).
-                changed.clear();
-                #[cfg(feature = "diagnostics")]
-                let at = std::time::Instant::now();
-                // SAFETY: the parts are ranges of the heap apart from one
-                // another, and only records that lie whole in one are its.
-                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                #[cfg(feature = "diagnostics")]
-                {
-                    out.ns[1] += since(at);
-                }
-                records
-            };
-            #[cfg(feature = "diagnostics")]
-            let at = std::time::Instant::now();
-            for &index in &changed {
-                let at = (u64::from(index) - first) as usize * step as usize;
-                let word = |n: usize| {
-                    records
-                        .get(at + 4 * n..at + 4 * n + 4)
-                        .and_then(|b| b.try_into().ok())
-                        .map_or(0, u32::from_le_bytes)
-                };
-                if check {
-                    // Renderer port #2's fallback: what no mark told of.
-                    crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
-                }
-                if !samplers && word(0) == VIEW_TAG {
-                    // A draw's own table: defer past `stamp + COPIED_FRAMES + 1`
-                    // instead of silently dropping after `self.copied` was mutated
-                    // (`ARCH-08`), using `quick_matches()` as a cheap no-op check.
-                    if let Some(due_frame) = host.copied_tabled_until(index, frame) {
-                        let key = u64::from(word(2)) << 32 | u64::from(word(1));
-                        if !host.quick_matches(index, key) {
-                            out.tabled_wait.push((due_frame, index));
-                        }
-                        out.tabled += 1;
-                        continue;
-                    }
-                    // Buffer views and placed textures get no host
-                    // slot from this anyway, they wait for a draw
-                    // or a pass: noted some frames on, unless a
-                    // draw's table turns out to hold them.
-                    if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED | OBJECT_BUFFER) && host.copied_waits() {
-                        out.wait.push(index);
-                        continue;
-                    }
-                }
-                // No view, in a slot that shows none: nothing to make or
-                // unmake (32,000 of 41,000 a frame on the water, run
-                // b2-water).
-                if word(0) != VIEW_TAG && host.shows_none(index) {
-                    out.nothing += 1;
-                    continue;
-                }
-                // Non-view unmakes (`~4.1k/f`) are deferred off `sync_heaps_marked`
-                // onto maintenance (`CPU-02`), where each re-checks `word(0) != VIEW_TAG`.
-                if defer_unmake && !samplers && word(0) != VIEW_TAG {
-                    out.unmake.push(index);
-                    out.kinds[0] += 1;
-                    continue;
-                }
-                out.make.push(index);
-                out.kinds[if samplers {
-                    3
-                } else if word(0) != VIEW_TAG {
-                    0
-                } else if word(2) >> KIND_SHIFT == 0 {
-                    1
-                } else {
-                    2
-                }] += 1;
+                continue;
             }
-            #[cfg(feature = "diagnostics")]
-            {
-                out.ns[2] += since(at);
+            // O(1) per-heap `tabled_bitmap` pre-filter: skip draw-table slots BEFORE
+            // reading/comparing guest descriptor memory in `sync_heaps_marked`.
+            if prefilter_tabled && !check {
+                let skipped = host.non_tabled_runs(first as u32, total_count as u32, &mut scan_runs);
+                out.tabled += u64::from(skipped);
+                if scan_runs.is_empty() {
+                    if !port {
+                        out.pages += 1;
+                    }
+                    continue;
+                }
+            } else {
+                scan_runs.clear();
+                scan_runs.push((first as u32, total_count as u32));
+            }
+            if !port || check {
+                out.pages += 1;
+                out.views += u64::from(crate::watch::guarded(from, to));
+            }
+            for &(sub_first_u32, sub_count_u32) in &scan_runs {
+                let sub_first = u64::from(sub_first_u32);
+                let sub_count = u64::from(sub_count_u32);
+                let sub_lead = (start + sub_first * step) as usize;
+                let sub_bytes = (sub_count * step) as usize;
+                let records: &[u8] = if in_place {
+                    // Read where they are, each record once, and compared
+                    // as it is read (`host::Copied::changes_in_place`).
+                    #[cfg(feature = "diagnostics")]
+                    let at = std::time::Instant::now();
+                    changed.clear();
+                    // SAFETY: as below; title memory is read by a copy that
+                    // fails where a page is not there.
+                    let whole = unsafe {
+                        copied.changes_in_place(sub_first_u32, sub_lead as *const u8, sub_count as usize, &mut bits, &mut changed)
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        out.ns[1] += since(at);
+                    }
+                    out.bytes += sub_bytes as u64;
+                    out.looked += sub_count;
+                    out.short += u64::from(!whole);
+                    // What was read of the changed records is in the records
+                    // last seen now.
+                    // SAFETY: this part's records alone, which nothing else
+                    // writes meanwhile.
+                    unsafe { copied.seen(sub_first_u32, sub_count as usize) }
+                } else {
+                    // The page's records are read through the kernel, into a
+                    // copy: a page the title unmaps meanwhile fails the read
+                    // where 2,048 reads in place would fault.
+                    #[cfg(feature = "diagnostics")]
+                    let at = std::time::Instant::now();
+                    page_bytes.resize(sub_bytes, 0);
+                    if !crate::host::read_into(sub_lead as *const u8, &mut page_bytes) {
+                        continue;
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        out.ns[0] += since(at);
+                    }
+                    out.bytes += sub_bytes as u64;
+                    out.looked += sub_count;
+                    // Only the records that are not the ones last seen
+                    // there (`host::Copied::changes`).
+                    changed.clear();
+                    #[cfg(feature = "diagnostics")]
+                    let at = std::time::Instant::now();
+                    // SAFETY: the parts are ranges of the heap apart from one
+                    // another, and only records that lie whole in one are its.
+                    unsafe { copied.changes(sub_first_u32, &page_bytes[..sub_bytes], &mut changed) };
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        out.ns[1] += since(at);
+                    }
+                    &page_bytes[..sub_bytes]
+                };
+                #[cfg(feature = "diagnostics")]
+                let at = std::time::Instant::now();
+                for &index in &changed {
+                    let at = (u64::from(index) - sub_first) as usize * step as usize;
+                    let word = |n: usize| {
+                        records
+                            .get(at + 4 * n..at + 4 * n + 4)
+                            .and_then(|b| b.try_into().ok())
+                            .map_or(0, u32::from_le_bytes)
+                    };
+                    if check {
+                        // Renderer port #2's fallback: what no mark told of.
+                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
+                    }
+                    if !samplers && word(0) == VIEW_TAG {
+                        // A draw's own table: defer past `stamp + COPIED_FRAMES + 1`
+                        // instead of silently dropping after `self.copied` was mutated
+                        // (`ARCH-08`), using `quick_matches()` as a cheap no-op check.
+                        if let Some(due_frame) = host.copied_tabled_until(index, frame) {
+                            let key = u64::from(word(2)) << 32 | u64::from(word(1));
+                            if !host.quick_matches(index, key) {
+                                out.tabled_wait.push((due_frame, index));
+                            }
+                            out.tabled += 1;
+                            continue;
+                        }
+                        // Buffer views and placed textures get no host
+                        // slot from this anyway, they wait for a draw
+                        // or a pass: noted some frames on, unless a
+                        // draw's table turns out to hold them.
+                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED | OBJECT_BUFFER) && host.copied_waits() {
+                            out.wait.push(index);
+                            continue;
+                        }
+                    }
+                    // No view, in a slot that shows none: nothing to make or
+                    // unmake (32,000 of 41,000 a frame on the water, run
+                    // b2-water).
+                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                        out.nothing += 1;
+                        continue;
+                    }
+                    // Non-view unmakes (`~4.1k/f`) are deferred off `sync_heaps_marked`
+                    // onto maintenance (`CPU-02`), where each re-checks `word(0) != VIEW_TAG`.
+                    if defer_unmake && !samplers && word(0) != VIEW_TAG {
+                        out.unmake.push(index);
+                        out.kinds[0] += 1;
+                        continue;
+                    }
+                    out.make.push(index);
+                    out.kinds[if samplers {
+                        3
+                    } else if word(0) != VIEW_TAG {
+                        0
+                    } else if word(2) >> KIND_SHIFT == 0 {
+                        1
+                    } else {
+                        2
+                    }] += 1;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    out.ns[2] += since(at);
+                }
             }
             if let Some(began) = checking {
                 crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
@@ -1053,6 +1074,14 @@ fn sync_heaps_maintenance_step(pending: &mut Vec<(usize, Vec<u32>)>, preemptible
             }
             if demanded() {
                 break;
+            }
+            // Sweep expired `tabled_bitmap` bits periodically so any draw-table
+            // slot repurposed to bindless is cleared and re-checked off the submit path.
+            if !heap.samplers() {
+                let expired = host.sweep_expired_tabled_bitmap(frame);
+                if !expired.is_empty() {
+                    host.copied_wait_at(frame, expired);
+                }
             }
             let port = crate::port_descriptors::adopted(start);
             if !port {

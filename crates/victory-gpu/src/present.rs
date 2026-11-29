@@ -13,10 +13,12 @@
 //!   hardware supports `DXGI_FEATURE_PRESENT_ALLOW_TEARING`).
 //! - `VICTORY_VSYNC`: opt-in (`1` presents with `SyncInterval = 1` and
 //!   suppresses `DXGI_PRESENT_ALLOW_TEARING`).
-//! - `VICTORY_WAITABLE_SWAPCHAIN`: opt-in (`1` creates the swap chain with
-//!   `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`).
+//! - `VICTORY_WAITABLE_SWAPCHAIN`: opt-out (`0` disables; unset or non-`0`
+//!   enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`).
 //! - `VICTORY_MAX_FRAME_LATENCY`: optional `u32` clamped to `1..=16` (default
-//!   `1` when waitable swapchain is enabled).
+//!   `2` when waitable swapchain is enabled).
+//! - `VICTORY_SWAPCHAIN_BUFFERS`: optional `u32` clamped to `2..=16` (default
+//!   `3`, or `max_frame_latency + 1` when larger).
 //! - `VICTORY_HDR`: opt-in (`1` enables HDR10 output when the host monitor is
 //!   actively in HDR10 mode).
 
@@ -26,7 +28,7 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -41,6 +43,7 @@ struct PresentConfig {
     vsync: bool,
     waitable: bool,
     max_frame_latency: u32,
+    buffer_count: u32,
     hdr: bool,
 }
 
@@ -50,19 +53,23 @@ impl PresentConfig {
         vsync: Option<&str>,
         waitable: Option<&str>,
         max_latency: Option<&str>,
+        buffers: Option<&str>,
         hdr: Option<&str>,
     ) -> Self {
+        let waitable = parse_opt_out(waitable);
+        let max_frame_latency = parse_max_frame_latency(max_latency);
         Self {
-            tearing: parse_tearing(tearing),
+            tearing: parse_opt_out(tearing),
             vsync: parse_opt_in(vsync),
-            waitable: parse_opt_in(waitable),
-            max_frame_latency: parse_max_frame_latency(max_latency),
+            waitable,
+            max_frame_latency,
+            buffer_count: resolve_buffer_count(waitable, max_frame_latency, buffers),
             hdr: parse_opt_in(hdr),
         }
     }
 }
 
-fn parse_tearing(value: Option<&str>) -> bool {
+fn parse_opt_out(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
@@ -73,7 +80,29 @@ fn parse_opt_in(value: Option<&str>) -> bool {
 fn parse_max_frame_latency(value: Option<&str>) -> u32 {
     value
         .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(1, |n| n.clamp(1, 16))
+        .map_or(2, |n| n.clamp(1, 16))
+}
+
+fn resolve_buffer_count(waitable: bool, max_frame_latency: u32, override_buffers: Option<&str>) -> u32 {
+    if let Some(n) = override_buffers.and_then(|v| v.trim().parse::<u32>().ok()) {
+        return n.clamp(2, 16);
+    }
+    if waitable {
+        (max_frame_latency + 1).clamp(3, 16)
+    } else {
+        3
+    }
+}
+
+fn build_swap_chain_flags(tearing_enabled: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flag_bits = 0i32;
+    if tearing_enabled {
+        flag_bits |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+    }
+    if waitable {
+        flag_bits |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flag_bits)
 }
 
 fn config() -> PresentConfig {
@@ -83,15 +112,22 @@ fn config() -> PresentConfig {
         let vsync = std::env::var("VICTORY_VSYNC").ok();
         let waitable = std::env::var("VICTORY_WAITABLE_SWAPCHAIN").ok();
         let max_latency = std::env::var("VICTORY_MAX_FRAME_LATENCY").ok();
+        let buffers = std::env::var("VICTORY_SWAPCHAIN_BUFFERS").ok();
         let hdr = std::env::var("VICTORY_HDR").ok();
         PresentConfig::from_vars(
             tearing.as_deref(),
             vsync.as_deref(),
             waitable.as_deref(),
             max_latency.as_deref(),
+            buffers.as_deref(),
             hdr.as_deref(),
         )
     })
+}
+
+/// Flushes any pending asynchronous PNG frame captures before process shutdown.
+pub fn drain_captures() {
+    crate::capture::drain();
 }
 
 /// Queries whether the host DXGI runtime and driver support tearing
@@ -364,6 +400,7 @@ pub(crate) struct PresentState {
     tearing_enabled: bool,
     vsync: bool,
     waitable: Option<HANDLE>,
+    latency_awaited: bool,
     max_frame_latency: u32,
     swap_chain_flags: DXGI_SWAP_CHAIN_FLAG,
     buffer_count: u32,
@@ -478,19 +515,8 @@ pub(crate) fn create_swap_chain(
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
         }
 
-        let mut flag_bits = 0i32;
-        if tearing_enabled {
-            flag_bits |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
-        }
-        if cfg.waitable {
-            flag_bits |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
-        }
-        let swap_chain_flags = DXGI_SWAP_CHAIN_FLAG(flag_bits);
-        let buffer_count = if cfg.waitable {
-            (cfg.max_frame_latency + 1).clamp(2, 16)
-        } else {
-            2
-        };
+        let swap_chain_flags = build_swap_chain_flags(tearing_enabled, cfg.waitable);
+        let buffer_count = cfg.buffer_count;
 
         let hdr_supported = cfg.hdr && query_hdr_for_hwnd(Some(hwnd)).supported;
         let actual_format = requested_format;
@@ -516,7 +542,13 @@ pub(crate) fn create_swap_chain(
 
         let mut waitable = None;
         if cfg.waitable {
-            let _ = swap_chain.SetMaximumFrameLatency(cfg.max_frame_latency);
+            if let Err(err) = swap_chain.SetMaximumFrameLatency(cfg.max_frame_latency) {
+                tracing::warn!(
+                    error = %err,
+                    max_latency = cfg.max_frame_latency,
+                    "SetMaximumFrameLatency failed"
+                );
+            }
             let handle = swap_chain.GetFrameLatencyWaitableObject();
             if !handle.is_invalid() {
                 waitable = Some(handle);
@@ -543,6 +575,7 @@ pub(crate) fn create_swap_chain(
             tearing_enabled,
             vsync: cfg.vsync,
             waitable,
+            latency_awaited: false,
             max_frame_latency: cfg.max_frame_latency,
             swap_chain_flags,
             buffer_count,
@@ -566,12 +599,18 @@ impl PresentState {
         self.hdr_active
     }
 
-    pub(crate) fn wait_for_latency(&self) {
+    pub(crate) fn wait_for_latency(&mut self) {
+        if self.latency_awaited {
+            return;
+        }
         if let Some(handle) = self.waitable
             && !handle.is_invalid()
         {
             // SAFETY: valid DXGI waitable object handle; 1 s timeout prevents deadlock.
-            let _ = unsafe { WaitForSingleObjectEx(handle, 1000, false) };
+            let waited = unsafe { WaitForSingleObjectEx(handle, 1000, false) };
+            if waited == WAIT_OBJECT_0 {
+                self.latency_awaited = true;
+            }
         }
     }
 
@@ -591,6 +630,7 @@ impl PresentState {
 
     pub(crate) fn present(&mut self, swap_chain: &IDXGISwapChain3) {
         HAS_PRESENTED.store(true, Ordering::Release);
+        self.latency_awaited = false;
         // SAFETY: `swap_chain` is live.
         unsafe {
             if self.vsync {
@@ -1019,31 +1059,73 @@ mod tests {
 
     #[test]
     fn config_parsing_defaults_and_overrides() {
-        let def = PresentConfig::from_vars(None, None, None, None, None);
+        let def = PresentConfig::from_vars(None, None, None, None, None, None);
         assert!(def.tearing);
         assert!(!def.vsync);
-        assert!(!def.waitable);
-        assert_eq!(def.max_frame_latency, 1);
+        assert!(def.waitable);
+        assert_eq!(def.max_frame_latency, 2);
+        assert_eq!(def.buffer_count, 3);
         assert!(!def.hdr);
 
-        let disabled =
-            PresentConfig::from_vars(Some("0"), Some("1"), Some("1"), Some("3"), Some("1"));
-        assert!(!disabled.tearing);
-        assert!(disabled.vsync);
-        assert!(disabled.waitable);
-        assert_eq!(disabled.max_frame_latency, 3);
-        assert!(disabled.hdr);
+        let overrides = PresentConfig::from_vars(
+            Some("0"),
+            Some("1"),
+            Some("0"),
+            Some("3"),
+            Some("4"),
+            Some("1"),
+        );
+        assert!(!overrides.tearing);
+        assert!(overrides.vsync);
+        assert!(!overrides.waitable);
+        assert_eq!(overrides.max_frame_latency, 3);
+        assert_eq!(overrides.buffer_count, 4);
+        assert!(overrides.hdr);
 
-        // Non-"0" tearing stays enabled; latency clamps to 1..=16; invalid defaults to 1.
-        assert!(parse_tearing(Some("1")));
-        assert!(parse_tearing(Some("yes")));
-        assert!(!parse_tearing(Some(" 0 ")));
+        // Non-"0" opt-out stays enabled; latency clamps to 1..=16; invalid defaults to 2.
+        assert!(parse_opt_out(Some("1")));
+        assert!(parse_opt_out(Some("yes")));
+        assert!(!parse_opt_out(Some(" 0 ")));
         assert_eq!(parse_max_frame_latency(Some("0")), 1);
         assert_eq!(parse_max_frame_latency(Some("99")), 16);
-        assert_eq!(parse_max_frame_latency(Some("bad")), 1);
+        assert_eq!(parse_max_frame_latency(Some("bad")), 2);
         assert!(!parse_opt_in(Some("0")));
         assert!(!parse_opt_in(Some("true")));
         assert!(parse_opt_in(Some(" 1 ")));
+    }
+
+    #[test]
+    fn swapchain_defaults_triple_buffered_waitable_and_preserves_flags() {
+        // Default buffer count is 3 even when waitable is disabled or latency is 1.
+        assert_eq!(resolve_buffer_count(true, 2, None), 3);
+        assert_eq!(resolve_buffer_count(true, 1, None), 3);
+        assert_eq!(resolve_buffer_count(false, 1, None), 3);
+        assert_eq!(resolve_buffer_count(true, 3, None), 4);
+        assert_eq!(resolve_buffer_count(true, 16, None), 16);
+        // Explicit env override clamps to 2..=16; invalid falls back to default 3.
+        assert_eq!(resolve_buffer_count(true, 2, Some("1")), 2);
+        assert_eq!(resolve_buffer_count(true, 2, Some("5")), 5);
+        assert_eq!(resolve_buffer_count(true, 2, Some("99")), 16);
+        assert_eq!(resolve_buffer_count(true, 2, Some("bad")), 3);
+
+        // Flags preserve both ALLOW_TEARING and FRAME_LATENCY_WAITABLE_OBJECT for creation & ResizeBuffers.
+        let both = build_swap_chain_flags(true, true);
+        assert_ne!(both.0 & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0, 0);
+        assert_ne!(both.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0, 0);
+
+        let waitable_only = build_swap_chain_flags(false, true);
+        assert_eq!(waitable_only.0 & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0, 0);
+        assert_ne!(
+            waitable_only.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+            0
+        );
+
+        let tearing_only = build_swap_chain_flags(true, false);
+        assert_ne!(tearing_only.0 & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0, 0);
+        assert_eq!(
+            tearing_only.0 & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0,
+            0
+        );
     }
 
     #[test]

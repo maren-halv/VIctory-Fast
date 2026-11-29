@@ -23,8 +23,8 @@ use windows::core::{Interface, s};
 use crate::host::{Host, HostList, Prelude, compile, host, mapped, name, not_resident, resident, transition};
 use crate::object::This;
 
-/// Size of each 256B-aligned tiered AS backing slab (32 MiB, reclaimable when empty, `ARCH-10`).
-const AS_SLAB_SIZE: u64 = 32 << 20;
+/// Size of each 256B-aligned tiered AS backing slab (8 MiB, reclaimable when empty, `R3-E`).
+const AS_SLAB_SIZE: u64 = 8 << 20;
 /// Required DXR alignment for acceleration structures and scratch buffers.
 const AS_ALIGN: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 /// Default initial reservation for a pre-bound TLAS slot so `HostHeap` SRVs
@@ -44,16 +44,18 @@ const MAX_READBACK_BYTES_PER_SUB: u64 = 16 << 20;
 const MAX_UPGRADE_GEOMS: usize = 2048;
 /// Maximum triangle slots (including sparse NaN holes) per upgraded static BLAS (524,288 tris = 18 MiB).
 const MAX_UPGRADE_TRIS: usize = 524_288;
-/// Maximum upgraded static BLASes drained per submission.
+/// Maximum upgraded static BLASes (full BLAS rebuild) drained per submission.
 const MAX_UPGRADES_PER_SUB: usize = 16;
+/// Maximum lightweight normals-only static BLAS uploads drained per submission.
+const MAX_NORMALS_ONLY_PER_SUB: usize = 128;
 /// Maximum vertex bytes uploaded in one multi-upgrade batch (16 MiB; a single valid upgrade up to 18 MiB still runs).
 const MAX_UPGRADE_BATCH_BYTES: u64 = 16 << 20;
 /// Maximum active static upgrades in the primary GPU-build queue before spilling to overflow ring.
 const MAX_PENDING_UPGRADES: usize = 256;
 /// Maximum decoded upgrades buffered in the decode worker's bounded overflow re-queue ring (`ARCH-10`).
-const MAX_OVERFLOW_UPGRADES: usize = 4096;
+const MAX_OVERFLOW_UPGRADES: usize = 16_384;
 /// Maximum Frame-0 static BLASes awaiting deferred node readback re-queue when a single burst exceeds `MAX_READBACK_BYTES_PER_SUB`.
-const MAX_PENDING_READBACK_REQUEUE: usize = 2048;
+const MAX_PENDING_READBACK_REQUEUE: usize = 8192;
 /// Maximum static BLAS compactions drained per submission.
 const MAX_COMPACTIONS_PER_SUB: usize = 16;
 /// Maximum queued static BLAS compactions awaiting GPU copy.
@@ -74,12 +76,12 @@ const MAX_POOLED_EXTRACT_VERTS_BYTES: u64 = 4 << 20;
 const MAX_POOLED_HOST_INSTANCES_BYTES: u64 = 2 << 20;
 /// Number of idle DXR submissions after which unused static staging buffers on a `DxrSubmission` are dropped asynchronously (`ARCH-10`).
 const IDLE_STAGING_TRIM_SUBS: u64 = 60;
-/// Evict BLASes unreachable from any scanned TLAS for more than this many TLAS epochs (`ARCH-10`).
-const BLAS_GC_UNREACHABLE_EPOCHS: u64 = 300;
-/// Evict BLASes whose GPU `blas_last_epoch` is older than `readback_epoch - 600` (`R2-F`).
-const BLAS_GC_GPU_UNREACHABLE_EPOCHS: u64 = 600;
-/// Minimum TLAS epochs between periodic `AS_MAP` reachability GC sweeps.
-const BLAS_GC_SWEEP_INTERVAL_EPOCHS: u64 = 60;
+/// Evict dynamic BLASes unreachable from any CPU-scanned TLAS for more than this many frames.
+const BLAS_GC_UNREACHABLE_FRAMES: u64 = 300;
+/// Evict dynamic BLASes whose GPU `blas_last_epoch` frame stamp is older than `readback_frame - 600`.
+const BLAS_GC_GPU_UNREACHABLE_FRAMES: u64 = 600;
+/// Minimum frames between periodic `AS_MAP` dynamic-BLAS reachability GC sweeps.
+const BLAS_GC_SWEEP_INTERVAL_FRAMES: u64 = 60;
 /// Dense per-BLAS liveness slots in `blas_last_epoch` (`16,384 × u32 = 64 KiB`, `R2-F`).
 const BLAS_EPOCH_SLOTS: usize = 16_384;
 /// Per-TLAS `TRIANGLE_CULL_DISABLE` observation slots appended to `blas_last_epoch` (`64 × u32 = 256 B`).
@@ -95,6 +97,10 @@ const TLAS_CULL_READBACK_INTERVAL: u64 = 30;
 const TLAS_CULL_CONFIRM_MIN_EPOCH: u64 = 16;
 /// Hard per-frame cap on periodic full dynamic BLAS rebuilds (`R2-F`).
 const MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME: u32 = 4;
+/// Maximum live static BLASes migrated per frame out of sparse (<30% live) slabs via `COPY_MODE_CLONE` (`R3-E`).
+const MAX_SLAB_DEFRAG_PER_FRAME: usize = 4;
+const SLAB_DEFRAG_OCCUPANCY_NUM: u64 = 3;
+const SLAB_DEFRAG_OCCUPANCY_DEN: u64 = 10;
 /// Dynamic `dxr_room_kept()` steady-state Local VRAM headroom reserve (128 MiB).
 const DXR_STEADY_RESERVE_BYTES: u64 = 128 << 20;
 /// Dynamic `dxr_room_kept()` streaming Local VRAM headroom reserve (256 MiB).
@@ -245,11 +251,13 @@ fn parse_u8_mask(s: &str) -> Option<u8> {
 }
 
 /// Whether cull-enabled mirror TLASes are built alongside primary TLASes
-/// (`VICTORY_NATIVE_RT_MIRROR_TLAS=0` disables; default ON, `ARCH-13`).
+/// (`VICTORY_NATIVE_RT_MIRROR_TLAS=1` enables; default OFF — primary-TLAS
+/// single-pass `FrontBackTrack` preserves exact SW-BVH interior-volume GI parity
+/// and saves ~65 MiB of TLAS slab VRAM).
 pub(crate) fn mirror_tlas_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_NATIVE_RT_MIRROR_TLAS").is_none_or(|v| v != "0")
+        std::env::var_os("VICTORY_NATIVE_RT_MIRROR_TLAS").is_some_and(|v| v == "1")
     })
 }
 
@@ -281,11 +289,11 @@ fn clear_cull_disable_flag(r3_y: u32) -> u32 {
     r3_y & !0x0100_0000u32
 }
 
-/// Default `cull_mask_cfg` when Native DXR is active, mirror TLAS is disabled,
-/// and `VICTORY_NATIVE_RT_CULL_MASK` is unset: tags `TRIANGLE_CULL_DISABLE`
-/// instances with unused mask bit `0x02` (`tag:0x02`) to pair with
-/// `VICTORY_NATIVE_RT_FBT_SPLIT_MASK=0x02`.
-const DEFAULT_CULL_MASK_CFG: u32 = CULL_MASK_TAG_MODE | 0x02;
+/// Default `cull_mask_cfg` when `VICTORY_NATIVE_RT_CULL_MASK` is unset: `0` (preserve
+/// all 8 guest `InstanceInclusionMask` bits verbatim, because title shaders collectively
+/// use every mask bit — including bit `0x02` in `CS_ScreenProbes_TraceRays_BVH_*` `0xDA`).
+/// Opt-in `tag:<mask>` remains available when explicitly configured via env var.
+const DEFAULT_CULL_MASK_CFG: u32 = 0;
 
 /// Parses `VICTORY_NATIVE_RT_CULL_MASK` into the shader root constant `cull_mask_cfg`:
 /// - unset / empty -> `0` when `mirror_tlas` is enabled (preserving full 8-bit guest
@@ -668,11 +676,41 @@ struct SlabSlice {
     size: u64,
 }
 
+/// Deferred reclamation barrier: a retired AS slab slice, `dxr_normals` word range, or
+/// `blas_last_epoch` slot may only be reused once at least 3 full presents have completed
+/// AND both `DirectQ` and `ComputeQ` (`dxr_fence`) have drained past retirement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetireBarrier {
+    present_frame: u64,
+    direct_fence: u64,
+    dxr_fence: u64,
+}
+
+impl RetireBarrier {
+    const fn new(present_frame: u64, direct_fence: u64, dxr_fence: u64) -> Self {
+        Self {
+            present_frame,
+            direct_fence,
+            dxr_fence,
+        }
+    }
+
+    #[inline]
+    fn satisfied_by(
+        self,
+        completed_present_frame: u64,
+        completed_direct_fence: u64,
+        completed_dxr_fence: u64,
+    ) -> bool {
+        completed_present_frame >= self.present_frame
+            && completed_direct_fence >= self.direct_fence
+            && completed_dxr_fence >= self.dxr_fence
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RetiredSlice {
-    release_after_tlas_epoch: u64,
-    release_after_sub_seq: u64,
-    release_after_dxr_fence: u64,
+    barrier: RetireBarrier,
     slice: SlabSlice,
 }
 
@@ -690,6 +728,8 @@ struct HostAs {
     /// Optional cull-enabled mirror TLAS (`ARCH-13`) stored alongside primary TLAS entries.
     mirror_tlas: Option<MirrorTlas>,
     kind: AsKind,
+    /// `true` for rehydrated static world BLASes (never timeout-evicted by `sweep_unreachable_blases_in`).
+    is_static: bool,
     flags: u32,
     num_instances: u32,
     built: bool,
@@ -699,8 +739,8 @@ struct HostAs {
     consecutive_refits: u32,
     /// Compacted byte size read back from `POSTBUILD_INFO_COMPACTED_SIZE` (`0` if unknown).
     compacted_size: u64,
-    /// Last `tlas_build_epoch` in which this AS was created, updated, or observed in a TLAS.
-    last_seen_tlas_epoch: AtomicU64,
+    /// Last `frame::current()` in which this AS was created, updated, or observed in a TLAS.
+    last_seen_frame: AtomicU64,
     /// Fingerprint of resolved dynamic BLAS VB/IB/transform GPU VAs & strides for safe `BUILD_NORMALS` skip.
     geom_va_hash: u64,
     /// Fingerprint of CPU-watched source buffer IDs & write epochs at last dynamic build/refit (`0` = unskippable).
@@ -714,13 +754,17 @@ struct HostAs {
 }
 
 /// Simple best-fit bump + deferred-reclaim allocator over a contiguous `u32` word range
-/// inside `dxr_normals` (Region 1 geometry tables and Region 2 packed triangle normals).
+/// inside `dxr_normals` (Region 1 geometry tables and Region 2 packed triangle normals),
+/// with sparse ref-counting for `CopyAs(CLONE)` shared slices.
 struct WordPool {
     base: u32,
     end: u32,
     used: u32,
+    allocated_words: u32,
     free: Vec<(u32, u32)>,
-    retired: VecDeque<(u64, u64, u64, u32, u32)>,
+    retired: VecDeque<(RetireBarrier, u32, u32)>,
+    /// Ref-counts (`>= 2`) for cloned slices shared across multiple `HostAs` entries.
+    shared_refs: HashMap<u32, u32>,
 }
 
 impl WordPool {
@@ -729,9 +773,30 @@ impl WordPool {
             base,
             end,
             used: base,
+            allocated_words: 0,
             free: Vec::new(),
             retired: VecDeque::new(),
+            shared_refs: HashMap::new(),
         }
+    }
+
+    fn allocated_words(&self) -> u32 {
+        self.allocated_words
+    }
+
+    fn capacity_words(&self) -> u32 {
+        self.end.saturating_sub(self.base)
+    }
+
+    fn add_ref(&mut self, off: u32, len: u32) {
+        if off >= self.base && len > 0 {
+            let entry = self.shared_refs.entry(off).or_insert(1);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    fn is_shared(&self, off: u32) -> bool {
+        off >= self.base && self.shared_refs.contains_key(&off)
     }
 
     fn alloc(&mut self, count: u32) -> Option<u32> {
@@ -754,6 +819,7 @@ impl WordPool {
             } else {
                 self.free[idx] = (off + count, sz - count);
             }
+            self.allocated_words = self.allocated_words.saturating_add(count);
             return Some(off);
         }
         let next = self.used.checked_add(count)?;
@@ -762,32 +828,32 @@ impl WordPool {
         }
         let off = self.used;
         self.used = next;
+        self.allocated_words = self.allocated_words.saturating_add(count);
         Some(off)
     }
 
-    fn retire(
-        &mut self,
-        off: u32,
-        len: u32,
-        release_tlas_epoch: u64,
-        release_sub_seq: u64,
-        release_dxr_fence: u64,
-    ) {
-        if off >= self.base && len > 0 {
-            self.retired.push_back((
-                release_tlas_epoch,
-                release_sub_seq,
-                release_dxr_fence,
-                off,
-                len,
-            ));
+    fn retire(&mut self, off: u32, len: u32, barrier: RetireBarrier) {
+        if off < self.base || len == 0 {
+            return;
         }
+        if let Some(rc) = self.shared_refs.get_mut(&off) {
+            if *rc > 1 {
+                *rc -= 1;
+                if *rc == 1 {
+                    self.shared_refs.remove(&off);
+                }
+                return;
+            }
+            self.shared_refs.remove(&off);
+        }
+        self.retired.push_back((barrier, off, len));
     }
 
     fn free_now(&mut self, off: u32, len: u32) {
         if off < self.base || len == 0 {
             return;
         }
+        self.allocated_words = self.allocated_words.saturating_sub(len);
         let pos = self.free.partition_point(|&(o, _)| o < off);
         self.free.insert(pos, (off, len));
         // Coalesce with right neighbor.
@@ -814,17 +880,18 @@ impl WordPool {
 
     fn drain_retired(
         &mut self,
-        completed_tlas_epoch: u64,
-        completed_sub_seq: u64,
+        completed_present_frame: u64,
+        completed_direct_fence: u64,
         completed_dxr_fence: u64,
     ) {
         let mut i = 0;
         while i < self.retired.len() {
-            let (t_ep, s_seq, d_fence, off, len) = self.retired[i];
-            if completed_tlas_epoch >= t_ep
-                && completed_sub_seq >= s_seq
-                && completed_dxr_fence >= d_fence
-            {
+            let (barrier, off, len) = self.retired[i];
+            if barrier.satisfied_by(
+                completed_present_frame,
+                completed_direct_fence,
+                completed_dxr_fence,
+            ) {
                 self.retired.swap_remove_back(i);
                 self.free_now(off, len);
             } else {
@@ -940,7 +1007,7 @@ impl<B: Clone> SlabAllocator<B> {
             return Some((slab.buffer.clone(), slice, slab.gpu_base + offset));
         }
 
-        // Allocate a fresh 32 MiB (or oversized) backing slab, reusing any reclaimed slot index.
+        // Allocate a fresh 8 MiB (or oversized) backing slab, reusing any reclaimed slot index.
         let slab_size = need.max(AS_SLAB_SIZE).next_multiple_of(AS_ALIGN);
         let reuse_idx = self.slabs.iter().position(Option::is_none);
         let slab_idx = reuse_idx.unwrap_or(self.slabs.len());
@@ -966,37 +1033,119 @@ impl<B: Clone> SlabAllocator<B> {
         Some((buffer, slice, gpu_base))
     }
 
-    fn retire(
-        &mut self,
-        slice: SlabSlice,
-        release_after_tlas_epoch: u64,
-        release_after_sub_seq: u64,
-        release_after_dxr_fence: u64,
-    ) {
+    /// Live allocated bytes currently occupied in `slab` (excluding free-list holes).
+    fn slab_live_bytes(slab: &Slab<B>) -> u64 {
+        let recycled: u64 = slab.free.iter().map(|&(_, sz)| sz).sum();
+        slab.used.saturating_sub(recycled)
+    }
+
+    /// Returns slab indices whose live occupancy is strictly below `num / den`
+    /// (`> 0` live bytes) when at least one other live slab exists in this tier,
+    /// sorted ascending by live bytes so nearly-empty slabs drain and reclaim first.
+    fn fragmented_slabs(&self, num: u64, den: u64) -> Vec<usize> {
+        let live_slab_count = self.slabs.iter().filter(|s| s.is_some()).count();
+        if live_slab_count < 2 || den == 0 {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(u64, usize)> = self
+            .slabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let slab = slot.as_ref()?;
+                let live = Self::slab_live_bytes(slab);
+                (live > 0 && live.saturating_mul(den) < slab.size.saturating_mul(num))
+                    .then_some((live, idx))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(live, idx)| (live, idx));
+        candidates.into_iter().map(|(_, idx)| idx).collect()
+    }
+
+    /// Allocates `size` bytes into an existing live slab other than `exclude_slab_idx`
+    /// without ever creating a new slab (used by online `COPY_MODE_CLONE` defragmentation).
+    fn alloc_excluding_slab(&mut self, size: u64, exclude_slab_idx: usize) -> Option<(B, SlabSlice, u64)> {
+        let need = size.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
+
+        let mut best: Option<(usize, usize, u64)> = None;
+        'search: for (slab_idx, slot) in self.slabs.iter().enumerate() {
+            if slab_idx == exclude_slab_idx {
+                continue;
+            }
+            let Some(slab) = slot.as_ref() else { continue };
+            for (free_idx, &(_, range_size)) in slab.free.iter().enumerate() {
+                if range_size >= need {
+                    if best.is_none_or(|(_, _, best_sz)| range_size < best_sz) {
+                        best = Some((slab_idx, free_idx, range_size));
+                        if range_size == need {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((slab_idx, free_idx, _)) = best {
+            let slab = self.slabs[slab_idx].as_mut()?;
+            let (offset, range_size) = slab.free[free_idx];
+            if range_size == need {
+                slab.free.remove(free_idx);
+            } else {
+                slab.free[free_idx] = (offset + need, range_size - need);
+            }
+            let slice = SlabSlice {
+                tier: self.tier,
+                slab_idx,
+                offset,
+                size: need,
+            };
+            return Some((slab.buffer.clone(), slice, slab.gpu_base + offset));
+        }
+
+        if let Some((slab_idx, slab)) = self
+            .slabs
+            .iter_mut()
+            .enumerate()
+            .find_map(|(i, slot)| {
+                (i != exclude_slab_idx)
+                    .then(|| slot.as_mut().filter(|s| s.used + need <= s.size).map(|s| (i, s)))
+                    .flatten()
+            })
+        {
+            let offset = slab.used;
+            slab.used += need;
+            let slice = SlabSlice {
+                tier: self.tier,
+                slab_idx,
+                offset,
+                size: need,
+            };
+            return Some((slab.buffer.clone(), slice, slab.gpu_base + offset));
+        }
+
+        None
+    }
+
+    fn retire(&mut self, slice: SlabSlice, barrier: RetireBarrier) {
         if slice.size == 0 {
             return;
         }
-        self.retired.push_back(RetiredSlice {
-            release_after_tlas_epoch,
-            release_after_sub_seq,
-            release_after_dxr_fence,
-            slice,
-        });
+        self.retired.push_back(RetiredSlice { barrier, slice });
     }
 
     fn drain_retired(
         &mut self,
-        completed_tlas_epoch: u64,
-        completed_sub_seq: u64,
+        completed_present_frame: u64,
+        completed_direct_fence: u64,
         completed_dxr_fence: u64,
     ) -> usize {
         let mut freed = 0usize;
         let slabs = &mut self.slabs;
         self.retired.retain(|r| {
-            if completed_tlas_epoch >= r.release_after_tlas_epoch
-                && completed_sub_seq >= r.release_after_sub_seq
-                && completed_dxr_fence >= r.release_after_dxr_fence
-            {
+            if r.barrier.satisfied_by(
+                completed_present_frame,
+                completed_direct_fence,
+                completed_dxr_fence,
+            ) {
                 Self::free_in_slabs(slabs, r.slice);
                 freed += 1;
                 false
@@ -1125,8 +1274,8 @@ impl<B: Clone> SlabAllocator<B> {
     }
 }
 
-/// Two-tier 32 MiB AS slab allocator separating long-lived compacted static BLASes
-/// from high-churn dynamic BLASes, TLASes, and uncompacted pre-compact BLASes (`ARCH-10`).
+/// Two-tier 8 MiB AS slab allocator separating long-lived compacted static BLASes
+/// from high-churn dynamic BLASes, TLASes, and uncompacted pre-compact BLASes (`R3-E`).
 struct TieredSlabAllocator<B = ID3D12Resource> {
     static_compacted: SlabAllocator<B>,
     transient_dynamic_tlas: SlabAllocator<B>,
@@ -1149,38 +1298,33 @@ impl<B: Clone> TieredSlabAllocator<B> {
         }
     }
 
-    fn retire(
-        &mut self,
-        slice: SlabSlice,
-        release_after_tlas_epoch: u64,
-        release_after_sub_seq: u64,
-        release_after_dxr_fence: u64,
-    ) {
-        self.tier_mut(slice.tier).retire(
-            slice,
-            release_after_tlas_epoch,
-            release_after_sub_seq,
-            release_after_dxr_fence,
-        );
+    fn retire(&mut self, slice: SlabSlice, barrier: RetireBarrier) {
+        self.tier_mut(slice.tier).retire(slice, barrier);
     }
 
     fn free_now(&mut self, slice: SlabSlice) {
         self.tier_mut(slice.tier).free_now(slice);
     }
 
+    fn alloc_defrag(&mut self, tier: SlabTier, size: u64, exclude_slab_idx: usize) -> Option<(B, SlabSlice, u64)> {
+        self.tier_mut(tier).alloc_excluding_slab(size, exclude_slab_idx)
+    }
+
     fn drain_retired(
         &mut self,
-        completed_tlas_epoch: u64,
-        completed_sub_seq: u64,
+        completed_present_frame: u64,
+        completed_direct_fence: u64,
         completed_dxr_fence: u64,
     ) -> usize {
-        self.static_compacted
-            .drain_retired(completed_tlas_epoch, completed_sub_seq, completed_dxr_fence)
-            + self.transient_dynamic_tlas.drain_retired(
-                completed_tlas_epoch,
-                completed_sub_seq,
-                completed_dxr_fence,
-            )
+        self.static_compacted.drain_retired(
+            completed_present_frame,
+            completed_direct_fence,
+            completed_dxr_fence,
+        ) + self.transient_dynamic_tlas.drain_retired(
+            completed_present_frame,
+            completed_direct_fence,
+            completed_dxr_fence,
+        )
     }
 
     fn stats(&self) -> (u64, u64) {
@@ -1197,8 +1341,27 @@ static DXR_AUX_VRAM_BYTES: AtomicU64 = AtomicU64::new(0);
 static CURRENT_SUB_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Submission sequence of the most recent static BLAS extract/upgrade/compaction activity.
 static LAST_STREAM_SUB_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Highest `DirectQ` (`Host::fence`) value signalled on the GPU.
+static SUBMITTED_DIRECT_FENCE: AtomicU64 = AtomicU64::new(0);
 /// Highest `Host::dxr_fence` value submitted on `Host::compute_queue` (for Spec-Trap #16 retirement).
 static SUBMITTED_DXR_FENCE: AtomicU64 = AtomicU64::new(0);
+/// Monotonic count of host `Present()` calls submitted on `DirectQ`.
+static SUBMITTED_PRESENT_FRAME: AtomicU64 = AtomicU64::new(0);
+/// Highest `present_frame` whose `DirectQ` present submission has completed on the GPU.
+static COMPLETED_PRESENT_FRAME: AtomicU64 = AtomicU64::new(0);
+/// `(present_frame, direct_fence_at_present)` queue advancing `COMPLETED_PRESENT_FRAME`
+/// strictly as `DirectQ` completes each presented frame.
+static PRESENT_FENCES: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn note_submitted_direct_fence(val: u64) {
+    if val > 0 {
+        SUBMITTED_DIRECT_FENCE.fetch_max(val, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn submitted_direct_fence() -> u64 {
+    SUBMITTED_DIRECT_FENCE.load(Ordering::Acquire)
+}
 
 pub(crate) fn note_submitted_dxr_fence(val: u64) {
     if val > 0 {
@@ -1206,12 +1369,63 @@ pub(crate) fn note_submitted_dxr_fence(val: u64) {
     }
 }
 
-fn retire_dxr_fence_target() -> u64 {
-    if host().is_some_and(Host::dxr_async_compute) {
-        SUBMITTED_DXR_FENCE.load(Ordering::Acquire).saturating_add(2)
-    } else {
-        0
+/// Records that one host `Present()` just finished on `DirectQ` at the latest
+/// submitted `DirectQ` fence value, advancing `COMPLETED_PRESENT_FRAME` for any
+/// prior presents whose GPU fence has already completed.
+pub(crate) fn note_present() {
+    let pf = SUBMITTED_PRESENT_FRAME.fetch_add(1, Ordering::AcqRel) + 1;
+    let direct_fence = SUBMITTED_DIRECT_FENCE.load(Ordering::Acquire);
+    let completed_direct = host().map_or(u64::MAX, Host::direct_fence_completed);
+    let mut q = PRESENT_FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back((pf, direct_fence));
+    while q.len() > 64 {
+        if let Some((old_pf, _)) = q.pop_front() {
+            COMPLETED_PRESENT_FRAME.fetch_max(old_pf, Ordering::AcqRel);
+        }
     }
+    while let Some(&(front_pf, front_fence)) = q.front() {
+        if completed_direct >= front_fence {
+            q.pop_front();
+            COMPLETED_PRESENT_FRAME.fetch_max(front_pf, Ordering::AcqRel);
+        } else {
+            break;
+        }
+    }
+}
+
+fn advance_completed_present_frame(completed_direct_fence: u64) -> u64 {
+    let mut q = PRESENT_FENCES.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(&(front_pf, front_fence)) = q.front() {
+        if completed_direct_fence >= front_fence {
+            q.pop_front();
+            COMPLETED_PRESENT_FRAME.fetch_max(front_pf, Ordering::AcqRel);
+        } else {
+            break;
+        }
+    }
+    COMPLETED_PRESENT_FRAME.load(Ordering::Acquire)
+}
+
+fn retire_barrier_for(
+    retired_at_frame: u64,
+    last_direct_fence: u64,
+    track_direct_fence: bool,
+    submitted_dxr_fence: u64,
+    track_dxr_fence: bool,
+) -> RetireBarrier {
+    RetireBarrier::new(
+        retired_at_frame.saturating_add(3),
+        if track_direct_fence {
+            last_direct_fence.saturating_add(1)
+        } else {
+            0
+        },
+        if track_dxr_fence {
+            submitted_dxr_fence.saturating_add(1)
+        } else {
+            0
+        },
+    )
 }
 
 /// RAII wrapper tracking a DEFAULT-heap auxiliary DXR buffer in `DXR_AUX_VRAM_BYTES`.
@@ -1264,8 +1478,8 @@ fn dxr_room_kept_for(
 }
 
 /// Dynamic Local VRAM headroom reserve for Native DXR (`128 MiB` steady / `256 MiB`
-/// streaming, accounting for `DXR_AUX_VRAM_BYTES` and floored at 1 slab = `32 MiB`,
-/// or `VICTORY_CARD_ROOM_FOR_DXR_MB` when explicitly overridden; `ARCH-10`).
+/// streaming, accounting for `DXR_AUX_VRAM_BYTES` and floored at 1 slab = `8 MiB`,
+/// or `VICTORY_CARD_ROOM_FOR_DXR_MB` when explicitly overridden; `R3-E`).
 pub(crate) fn dxr_room_kept() -> u64 {
     if !enabled() {
         return 0;
@@ -1391,6 +1605,9 @@ struct UpgradedGeom {
 struct PendingStaticUpgrade {
     guest_key: u64,
     generation: u64,
+    /// When `false`, the Frame-0 single-geometry opaque sequential BLAS is already bit-exact
+    /// and only its packed octahedral triangle normals need uploading to `SLOT_DXR_NORMALS`.
+    needs_blas_rebuild: bool,
     geometries: Vec<UpgradedGeom>,
     vertices: Vec<[f32; 3]>,
     /// Per-geometry relative primitive offset table precomputed on `victory-dxr-decode` (`ARCH-14`).
@@ -1409,6 +1626,10 @@ pub(crate) struct DxrAsyncBatch {
     pub(crate) lists: Vec<Option<ID3D12CommandList>>,
     /// Whether `DirectQ` must wait on `dxr_fence` before subsequent Direct shaders.
     pub(crate) blocks_direct_shaders: bool,
+    /// Whether any list in this batch writes `normals_gpu`, requiring `ComputeQ` to wait on
+    /// `DirectQ` (`direct_fence` / `skin_fence`) before executing so `CS_RaytracingResolve`
+    /// never reads `t251` concurrently with a copy/UAV write or barrier.
+    pub(crate) writes_normals: bool,
     /// Whether any op in this batch wrote a guest postbuild buffer read back by `card.check`.
     pub(crate) wrote_guest_postbuild: bool,
 }
@@ -1452,6 +1673,8 @@ pub(crate) struct DxrSubmission {
     blas_epoch_rb: Option<(ID3D12Resource, u64)>,
     /// Non-zero when this submission scheduled an async `blas_last_epoch` readback at this `tlas_build_epoch`.
     blas_epoch_readback_epoch: u64,
+    /// `frame::current()` captured when this submission scheduled an async `blas_last_epoch` readback.
+    blas_epoch_readback_frame: u64,
     /// `true` for a full `BLAS_EPOCH_BYTES` readback; `false` for the 256-byte TLAS cull-flag tail only.
     blas_epoch_readback_full: bool,
     kept: Vec<ID3D12Resource>,
@@ -1499,6 +1722,7 @@ impl DxrSubmission {
             compact_queries: Vec::new(),
             blas_epoch_rb: None,
             blas_epoch_readback_epoch: 0,
+            blas_epoch_readback_frame: 0,
             blas_epoch_readback_full: false,
             kept: Vec::new(),
             kept_shadows: Vec::new(),
@@ -2056,14 +2280,14 @@ struct DxrState {
     blas_slot_free: Vec<u32>,
     /// Next never-allocated `slot_id` (`0..BLAS_EPOCH_SLOTS`).
     blas_slot_next: u32,
-    /// Deferred `slot_id` retirements `(release_tlas_epoch, release_sub_seq, release_dxr_fence, slot_id)`.
-    retired_epoch_slots: VecDeque<(u64, u64, u64, u32)>,
+    /// Deferred `slot_id` retirements `(barrier, slot_id)`.
+    retired_epoch_slots: VecDeque<(RetireBarrier, u32)>,
     /// Last `tlas_build_epoch` on which a full `64 KiB` `blas_last_epoch` readback was scheduled.
     last_epoch_readback_scheduled: u64,
     /// Last `tlas_build_epoch` on which a `256 B` per-TLAS cull-flag readback was scheduled.
     last_cull_readback_scheduled: u64,
-    /// Highest `tlas_build_epoch` whose full GPU `blas_last_epoch` readback completed and merged.
-    last_gpu_liveness_epoch: u64,
+    /// Highest `frame::current()` whose full GPU `blas_last_epoch` readback completed and merged.
+    last_gpu_liveness_frame: u64,
     /// Per-TLAS `cull_disable` slot registry (`guest_key` for slots `0..TLAS_CULL_SLOTS`).
     tlas_cull_keys: [u64; TLAS_CULL_SLOTS],
     /// Last `tlas_build_epoch` on which `TRIANGLE_CULL_DISABLE` was observed for each TLAS slot (`0` = never).
@@ -2072,12 +2296,20 @@ struct DxrState {
     tlas_first_seen_epoch: [u64; TLAS_CULL_SLOTS],
     /// Highest `tlas_build_epoch` whose TLAS cull-flag readback completed and merged.
     last_tlas_cull_readback_epoch: u64,
-    /// Frame number and count tracking the hard `<= 4` periodic full dynamic BLAS rebuild cap/frame.
+    /// Frame number and count tracking the hard `<= 4` existing dynamic full BLAS rebuild cap/frame.
     dyn_full_rebuilds_frame: u64,
     dyn_full_rebuilds_count: u32,
+    /// Round-robin rotation offset so deferred existing dynamic BLAS rebuilds never starve tail items.
+    dyn_rebuild_cursor: usize,
+    /// Frame number and count tracking budgeted online `COPY_MODE_CLONE` slab defragmentation (`R3-E`).
+    slab_defrag_frame: u64,
+    slab_defrag_count: usize,
     /// Shared 64 MiB default-heap `SLOT_DXR_NORMALS` lookup table (`t251` in `ROOT_CBV_SPACE`).
     normals_gpu: Option<(AuxVramBuf, u64)>,
     normals_init_needed: bool,
+    /// Immutable 256-byte `UPLOAD` buffer (`GENERIC_READ`) used as a non-null root SRV
+    /// binding when `BUILD_NORMALS_HLSL` zeroes Region 1 entries for empty/AABB geometries.
+    dummy_srv: Option<(ID3D12Resource, u64)>,
     geom_pool: WordPool,
     data_pool: WordPool,
     /// Mapped shared UAV buffer `[patched_ok, missing_blas, null_blas, total]` for diagnostics.
@@ -2087,15 +2319,25 @@ struct DxrState {
     /// Monotonic submission sequence numbers (submitted vs GPU-completed).
     sub_seq: u64,
     completed_sub_seq: u64,
-    /// Monotonic TLAS rebuild epochs (submitted vs GPU-completed) gating BLAS slice reclamation.
+    /// Monotonic TLAS rebuild epochs (submitted vs GPU-completed).
     tlas_build_epoch: u64,
     completed_tlas_epoch: u64,
-    /// Last `tlas_build_epoch` on which periodic unreachable-BLAS GC ran.
-    last_gc_tlas_epoch: u64,
-    /// Last `tlas_build_epoch` on which a CPU-readable TLAS instance array was scanned.
-    last_readable_tlas_scan_epoch: u64,
-    /// Last `tlas_build_epoch` on which a GPU-written (non-CPU-readable) TLAS was observed.
-    last_unreadable_tlas_epoch: u64,
+    /// Retirement clocks synced from `SUBMITTED_PRESENT_FRAME`, `SUBMITTED_DIRECT_FENCE`,
+    /// and `SUBMITTED_DXR_FENCE` (or driven directly in unit tests).
+    present_frame: u64,
+    last_direct_fence: u64,
+    last_dxr_fence: u64,
+    track_direct_fence: bool,
+    track_dxr_fence: bool,
+    /// Last `frame::current()` on which periodic dynamic unreachable-BLAS GC ran.
+    last_gc_frame: u64,
+    /// Last `frame::current()` on which a CPU-readable TLAS instance array was scanned.
+    last_readable_tlas_scan_frame: u64,
+    /// Last `frame::current()` on which a GPU-written (non-CPU-readable) TLAS was observed.
+    last_unreadable_tlas_frame: u64,
+    /// Guest TLAS keys whose primary or mirror GPUVA changed and whose `HostHeap` SRV slots
+    /// must be invalidated immediately after dropping `DXR_STATE` (avoids AB-BA lock inversion).
+    pending_tlas_invalidations: Vec<u64>,
     /// Reusable scratch buffer for SEH-safe TLAS instance BLAS-reachability scanning.
     inst_scan_buf: Vec<u8>,
     /// Cached dynamic BLAS `GetRaytracingAccelerationStructurePrebuildInfo` keyed by `(flags, topo_hash)`
@@ -2138,15 +2380,19 @@ impl DxrState {
             retired_epoch_slots: VecDeque::new(),
             last_epoch_readback_scheduled: 0,
             last_cull_readback_scheduled: 0,
-            last_gpu_liveness_epoch: 0,
+            last_gpu_liveness_frame: 0,
             tlas_cull_keys: [0u64; TLAS_CULL_SLOTS],
             tlas_cull_seen_epoch: [0u64; TLAS_CULL_SLOTS],
             tlas_first_seen_epoch: [0u64; TLAS_CULL_SLOTS],
             last_tlas_cull_readback_epoch: 0,
             dyn_full_rebuilds_frame: u64::MAX,
             dyn_full_rebuilds_count: 0,
+            dyn_rebuild_cursor: 0,
+            slab_defrag_frame: u64::MAX,
+            slab_defrag_count: 0,
             normals_gpu: None,
             normals_init_needed: true,
+            dummy_srv: None,
             geom_pool: WordPool::new(
                 victory_shader::emit::DXR_NORMALS_GEOM_BASE,
                 victory_shader::emit::DXR_NORMALS_DATA_BASE,
@@ -2161,9 +2407,15 @@ impl DxrState {
             completed_sub_seq: 0,
             tlas_build_epoch: 0,
             completed_tlas_epoch: 0,
-            last_gc_tlas_epoch: 0,
-            last_readable_tlas_scan_epoch: 0,
-            last_unreadable_tlas_epoch: 0,
+            present_frame: 0,
+            last_direct_fence: 0,
+            last_dxr_fence: 0,
+            track_direct_fence: false,
+            track_dxr_fence: false,
+            last_gc_frame: 0,
+            last_readable_tlas_scan_frame: 0,
+            last_unreadable_tlas_frame: 0,
+            pending_tlas_invalidations: Vec::new(),
             inst_scan_buf: Vec::new(),
             prebuild_cache: HashMap::new(),
             tlas_prebuild_cache: HashMap::new(),
@@ -2182,44 +2434,88 @@ impl DxrState {
         self.next_gen
     }
 
+    fn sync_retirement_clocks(&mut self) {
+        self.present_frame = self
+            .present_frame
+            .max(SUBMITTED_PRESENT_FRAME.load(Ordering::Acquire));
+        self.last_direct_fence = self
+            .last_direct_fence
+            .max(SUBMITTED_DIRECT_FENCE.load(Ordering::Acquire));
+        self.last_dxr_fence = self
+            .last_dxr_fence
+            .max(SUBMITTED_DXR_FENCE.load(Ordering::Acquire));
+        if let Some(h) = host() {
+            self.track_direct_fence = true;
+            if h.dxr_async_compute() {
+                self.track_dxr_fence = true;
+            }
+        }
+    }
+
+    fn retire_barrier(&self) -> RetireBarrier {
+        retire_barrier_for(
+            self.present_frame,
+            self.last_direct_fence,
+            self.track_direct_fence || self.last_direct_fence > 0,
+            self.last_dxr_fence,
+            self.track_dxr_fence || self.last_dxr_fence > 0,
+        )
+    }
+
+    fn note_tlas_va_changed(&mut self, guest_key: u64) {
+        let key = guest_key & !0xFF;
+        if key != 0 && key != EMPTY_TLAS_KEY && !self.pending_tlas_invalidations.contains(&key) {
+            self.pending_tlas_invalidations.push(key);
+        }
+    }
+
     /// Defers reclamation of a replaced AS slab slice (and optional mirror TLAS slice)
-    /// until it is guaranteed unreachable on the GPU (`tlas_build_epoch + 2 && sub_seq + 2 && dxr_fence`).
+    /// until at least 3 full presents AND both `DirectQ` and `dxr_fence` complete.
     fn retire_as(&mut self, old: &HostAs) {
-        let release_after_sub_seq = self.sub_seq.saturating_add(2);
-        let release_after_tlas_epoch = self.tlas_build_epoch.saturating_add(2);
-        let release_after_dxr_fence = retire_dxr_fence_target();
-        self.slabs.retire(
-            old.slice,
-            release_after_tlas_epoch,
-            release_after_sub_seq,
-            release_after_dxr_fence,
-        );
+        let barrier = self.retire_barrier();
+        self.slabs.retire(old.slice, barrier);
         if let Some(mirror) = &old.mirror_tlas {
-            self.slabs.retire(
-                mirror.slice,
-                release_after_tlas_epoch,
-                release_after_sub_seq,
-                release_after_dxr_fence,
-            );
+            self.slabs.retire(mirror.slice, barrier);
         }
         if old.normals_geom_len > 0 {
-            self.geom_pool.retire(
-                old.normals_geom_off,
-                old.normals_geom_len,
-                release_after_tlas_epoch,
-                release_after_sub_seq,
-                release_after_dxr_fence,
-            );
+            self.geom_pool
+                .retire(old.normals_geom_off, old.normals_geom_len, barrier);
         }
         if old.normals_data_len > 0 {
-            self.data_pool.retire(
-                old.normals_data_off,
-                old.normals_data_len,
-                release_after_tlas_epoch,
-                release_after_sub_seq,
-                release_after_dxr_fence,
-            );
+            self.data_pool
+                .retire(old.normals_data_off, old.normals_data_len, barrier);
         }
+    }
+
+    fn drain_retired_all(
+        &mut self,
+        completed_present_frame: u64,
+        completed_direct_fence: u64,
+        completed_dxr_fence: u64,
+    ) -> usize {
+        let freed = self.slabs.drain_retired(
+            completed_present_frame,
+            completed_direct_fence,
+            completed_dxr_fence,
+        );
+        self.slabs.reclaim_empty_slabs();
+        self.geom_pool.drain_retired(
+            completed_present_frame,
+            completed_direct_fence,
+            completed_dxr_fence,
+        );
+        self.data_pool.drain_retired(
+            completed_present_frame,
+            completed_direct_fence,
+            completed_dxr_fence,
+        );
+        self.sync_normals_pool_stats();
+        self.drain_retired_epoch_slots(
+            completed_present_frame,
+            completed_direct_fence,
+            completed_dxr_fence,
+        );
+        freed
     }
 
     fn get_or_alloc_blas_slot(&mut self, guest_va: u64) -> u32 {
@@ -2246,17 +2542,18 @@ impl DxrState {
 
     fn drain_retired_epoch_slots(
         &mut self,
-        completed_tlas_epoch: u64,
-        completed_sub_seq: u64,
+        completed_present_frame: u64,
+        completed_direct_fence: u64,
         completed_dxr_fence: u64,
     ) {
         let mut i = 0;
         while i < self.retired_epoch_slots.len() {
-            let (t_ep, s_seq, d_fence, slot) = self.retired_epoch_slots[i];
-            if completed_tlas_epoch >= t_ep
-                && completed_sub_seq >= s_seq
-                && completed_dxr_fence >= d_fence
-            {
+            let (barrier, slot) = self.retired_epoch_slots[i];
+            if barrier.satisfied_by(
+                completed_present_frame,
+                completed_direct_fence,
+                completed_dxr_fence,
+            ) {
                 self.retired_epoch_slots.swap_remove_back(i);
                 self.blas_slot_free.push(slot);
             } else {
@@ -2341,12 +2638,8 @@ impl DxrState {
         let key = guest_va & !0xFF;
         if let Some(slot) = self.blas_key_to_slot.remove(&key) {
             self.blas_slot_to_key[slot as usize] = 0;
-            self.retired_epoch_slots.push_back((
-                self.tlas_build_epoch.saturating_add(2),
-                self.sub_seq.saturating_add(2),
-                retire_dxr_fence_target(),
-                slot,
-            ));
+            let barrier = self.retire_barrier();
+            self.retired_epoch_slots.push_back((barrier, slot));
         }
         shift_delete_blas_hash(&mut self.blas_table, &mut self.hash_dirty, guest_va)
     }
@@ -2363,19 +2656,83 @@ impl DxrState {
         Some((aux.buf.clone(), *gpu))
     }
 
+    fn sync_normals_pool_stats(&self) {
+        NORMALS_GEOM_USED.store(u64::from(self.geom_pool.allocated_words()), Ordering::Relaxed);
+        NORMALS_DATA_USED.store(u64::from(self.data_pool.allocated_words()), Ordering::Relaxed);
+    }
+
+    /// Allocates `(normals_geom_off, normals_data_off)` from `geom_pool` and `data_pool`.
+    /// When `geom_len == 0`, uses the shader's direct 2-level single-geometry fast path
+    /// (`normals_geom_off == normals_data_off >= DXR_NORMALS_DATA_BASE`) without touching `geom_pool`.
+    /// Rolls back partial allocations on OOM, increments `NORMALS_OOM`, and logs a rate-limited `WARN`.
+    fn alloc_normals_slices(&mut self, geom_len: u32, data_len: u32) -> Option<(u32, u32)> {
+        if data_len == 0 {
+            return None;
+        }
+        let res = if geom_len == 0 {
+            self.data_pool.alloc(data_len).map(|doff| (doff, doff))
+        } else {
+            match (self.geom_pool.alloc(geom_len), self.data_pool.alloc(data_len)) {
+                (Some(go), Some(doff)) => Some((go, doff)),
+                (Some(go), None) => {
+                    self.geom_pool.free_now(go, geom_len);
+                    None
+                }
+                (None, Some(doff)) => {
+                    self.data_pool.free_now(doff, data_len);
+                    None
+                }
+                (None, None) => None,
+            }
+        };
+        self.sync_normals_pool_stats();
+        if res.is_none() {
+            let count = NORMALS_OOM.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 8 || count.is_power_of_two() || count.is_multiple_of(256) {
+                tracing::warn!(
+                    oom_count = count,
+                    req_geom = geom_len,
+                    req_data = data_len,
+                    geom_used = self.geom_pool.allocated_words(),
+                    geom_cap = self.geom_pool.capacity_words(),
+                    data_used = self.data_pool.allocated_words(),
+                    data_cap = self.data_pool.capacity_words(),
+                    "dxr: SLOT_DXR_NORMALS pool exhausted; BLAS will fall back to (0, 0, +1) normals"
+                );
+            }
+        }
+        res
+    }
+
     fn ensure_normals_gpu(&mut self, host: &Host) -> Option<(ID3D12Resource, u64)> {
         if self.normals_gpu.is_none() {
             let bytes = u64::from(victory_shader::emit::DXR_NORMALS_WORDS) * 4;
             let buf = host.uav_buffer(bytes)?;
             // SAFETY: live default-heap UAV buffer.
             let gpu = unsafe { buf.GetGPUVirtualAddress() };
-            name(&buf, || "victory dxr normals table (64 MiB)".into());
+            name(&buf, || format!("victory dxr normals table ({} MiB)", bytes >> 20));
             NORMALS_GPU_VA.store(gpu, Ordering::Release);
             self.normals_gpu = Some((AuxVramBuf::new(buf, bytes), gpu));
             self.normals_init_needed = true;
         }
         let (aux, gpu) = self.normals_gpu.as_ref()?;
         Some((aux.buf.clone(), *gpu))
+    }
+
+    /// Returns a live, non-null GPU VA permanently in `D3D12_RESOURCE_STATE_GENERIC_READ`
+    /// so `BUILD_NORMALS_HLSL` can always bind valid root SRVs when zeroing empty/AABB geometries.
+    fn ensure_dummy_srv(&mut self, host: &Host) -> u64 {
+        if self.dummy_srv.is_none()
+            && let Some((buf, ptr)) = host.upload_buffer(256)
+        {
+            // SAFETY: freshly mapped 256-byte upload buffer.
+            unsafe { std::ptr::write_bytes(ptr, 0, 256) };
+            // SAFETY: live upload buffer.
+            let gpu = unsafe { buf.GetGPUVirtualAddress() };
+            name(&buf, || "victory dxr dummy srv".into());
+            self.dummy_srv = Some((buf, gpu));
+        }
+        self.dummy_srv.as_ref().map_or(0, |(_, gpu)| *gpu)
     }
 
     fn ensure_hash_gpu(&mut self, host: &Host) -> Option<ID3D12Resource> {
@@ -2597,10 +2954,18 @@ fn lookup_blas_hash_in(blas_table: &[[u32; 8]], guest_va: u64) -> Option<(u64, u
     None
 }
 
+/// Flushes deferred `HostHeap` TLAS SRV invalidations outside `DXR_STATE` and `AS_MAP`
+/// locks so recording threads holding `HostHeap::made` never AB-BA deadlock on `DXR_STATE`.
+fn flush_tlas_invalidations(keys: Vec<u64>) {
+    for key in keys {
+        crate::descriptor::host::invalidate_tlas_va(key);
+    }
+}
+
 /// Evicts any resident host AS entries whose guest VA overlaps `[start, start + len)`
 /// (hook for `shadow::unregister` / `inplace` unmaps; `ARCH-10`).
 /// Shift-deletes evicted BLASes from `blas_table` and retires AS slices + `dxr_normals`
-/// words strictly behind `tlas_build_epoch + 2 && sub_seq + 2`.
+/// words strictly behind `present_frame + 3 && direct_fence + 1 && dxr_fence + 1`.
 #[allow(dead_code)]
 pub(crate) fn evict_range(start: u64, len: u64) {
     if len == 0 {
@@ -2619,37 +2984,45 @@ pub(crate) fn evict_range(start: u64, len: u64) {
     if !has_overlap {
         return;
     }
-    let mut state_guard = lock_state();
-    let Some(state) = state_guard.as_mut() else {
-        return;
-    };
-    let mut map = map_lock.write().unwrap_or_else(|e| e.into_inner());
-    let dead_keys: Vec<u64> = map
-        .keys()
-        .copied()
-        .filter(|&k| k != EMPTY_TLAS_KEY && k >= lo && k < hi)
-        .collect();
-    for key in dead_keys {
-        if let Some(old) = map.remove(&key) {
-            if old.kind == AsKind::Blas {
-                state.remove_blas_hash(key);
+    let evicted_tlas = {
+        let mut state_guard = lock_state();
+        let Some(state) = state_guard.as_mut() else {
+            return;
+        };
+        state.sync_retirement_clocks();
+        let mut map = map_lock.write().unwrap_or_else(|e| e.into_inner());
+        let dead_keys: Vec<u64> = map
+            .keys()
+            .copied()
+            .filter(|&k| k != EMPTY_TLAS_KEY && k >= lo && k < hi)
+            .collect();
+        for key in dead_keys {
+            if let Some(old) = map.remove(&key) {
+                if old.kind == AsKind::Blas {
+                    state.remove_blas_hash(key);
+                } else {
+                    state.note_tlas_va_changed(key);
+                }
+                state.retire_as(&old);
             }
-            state.retire_as(&old);
         }
-    }
+        drop(map);
+        std::mem::take(&mut state.pending_tlas_invalidations)
+    };
+    flush_tlas_invalidations(evicted_tlas);
 }
 
-/// Merges an async GPU `blas_last_epoch` readback (`16,384 × u32`) into `AS_MAP`'s
-/// per-BLAS `last_seen_tlas_epoch` atomics and advances `state.last_gpu_liveness_epoch` (`R2-F`).
+/// Merges an async GPU `blas_last_epoch` readback (`16,384 × u32` frame stamps) into
+/// `AS_MAP`'s per-BLAS `last_seen_frame` atomics and advances `state.last_gpu_liveness_frame`.
 fn merge_gpu_blas_epochs_in(
     state: &mut DxrState,
     map: &HashMap<u64, HostAs>,
-    readback_epoch: u64,
-    epochs: &[u32],
+    readback_frame: u64,
+    frames: &[u32],
 ) {
-    let limit = epochs.len().min(state.blas_slot_to_key.len());
-    for (slot_id, &gpu_ep) in epochs[..limit].iter().enumerate() {
-        if gpu_ep == 0 {
+    let limit = frames.len().min(state.blas_slot_to_key.len());
+    for (slot_id, &gpu_frame) in frames[..limit].iter().enumerate() {
+        if gpu_frame == 0 {
             continue;
         }
         let key = state.blas_slot_to_key[slot_id];
@@ -2658,14 +3031,14 @@ fn merge_gpu_blas_epochs_in(
             && entry.kind == AsKind::Blas
         {
             entry
-                .last_seen_tlas_epoch
-                .fetch_max(u64::from(gpu_ep), Ordering::Relaxed);
+                .last_seen_frame
+                .fetch_max(u64::from(gpu_frame), Ordering::Relaxed);
         }
     }
-    state.last_gpu_liveness_epoch = state.last_gpu_liveness_epoch.max(readback_epoch);
+    state.last_gpu_liveness_frame = state.last_gpu_liveness_frame.max(readback_frame);
 }
 
-/// Merges the per-TLAS `TRIANGLE_CULL_DISABLE` observation epochs (`64 × u32`) read back
+/// Merges the per-TLAS `TRIANGLE_CULL_DISABLE` observation stamps (`64 × u32`) read back
 /// from the tail of `blas_last_epoch` (`R2-F`).
 fn merge_gpu_tlas_cull_epochs(state: &mut DxrState, readback_epoch: u64, cull_epochs: &[u32]) {
     let limit = cull_epochs.len().min(TLAS_CULL_SLOTS);
@@ -2679,39 +3052,42 @@ fn merge_gpu_tlas_cull_epochs(state: &mut DxrState, readback_epoch: u64, cull_ep
         state.last_tlas_cull_readback_epoch.max(readback_epoch);
 }
 
-/// Periodic TLAS-reachability liveness sweep: evicts BLASes unreachable from any scanned
-/// TLAS, shift-deleting them from `blas_table` and retiring AS + `dxr_normals` slices
-/// behind `tlas_build_epoch + 2 && sub_seq + 2`.
+/// Periodic frame-based TLAS-reachability liveness sweep: evicts **dynamic** BLASes
+/// unreachable from any TLAS for `> 600` frames (never timeout-evicting static world
+/// BLASes, which are freed strictly on guest unmap via [`evict_range`]).
 ///
-/// Prefers GPU-side `blas_last_epoch` liveness (`last_seen_epoch + 600 < readback_epoch`),
-/// which works even when `guest_shadow.written() == true` (GPU-written TLAS instance buffers).
+/// Prefers GPU-side `blas_last_epoch` frame stamps (`last_seen_frame < readback_frame - 600`),
+/// which work even when `guest_shadow.written() == true` (GPU-written TLAS instance buffers).
 /// Falls back to CPU-readable TLAS scanning before the first GPU readback completes.
-fn sweep_unreachable_blases_in(state: &mut DxrState, map: &mut HashMap<u64, HostAs>) -> usize {
-    let epoch = state.tlas_build_epoch;
-    if epoch.saturating_sub(state.last_gc_tlas_epoch) < BLAS_GC_SWEEP_INTERVAL_EPOCHS {
+fn sweep_unreachable_blases_in(
+    state: &mut DxrState,
+    map: &mut HashMap<u64, HostAs>,
+    cur_frame: u64,
+) -> usize {
+    if cur_frame.saturating_sub(state.last_gc_frame) < BLAS_GC_SWEEP_INTERVAL_FRAMES {
         return 0;
     }
-    let use_gpu_liveness = state.last_gpu_liveness_epoch > BLAS_GC_GPU_UNREACHABLE_EPOCHS;
+    let use_gpu_liveness = state.last_gpu_liveness_frame > BLAS_GC_GPU_UNREACHABLE_FRAMES;
     let cutoff = if use_gpu_liveness {
         state
-            .last_gpu_liveness_epoch
-            .saturating_sub(BLAS_GC_GPU_UNREACHABLE_EPOCHS)
+            .last_gpu_liveness_frame
+            .saturating_sub(BLAS_GC_GPU_UNREACHABLE_FRAMES)
     } else {
-        if epoch <= BLAS_GC_UNREACHABLE_EPOCHS
-            || state.last_readable_tlas_scan_epoch == 0
-            || epoch.saturating_sub(state.last_readable_tlas_scan_epoch) >= BLAS_GC_UNREACHABLE_EPOCHS
-            || (state.last_unreadable_tlas_epoch > 0
-                && epoch.saturating_sub(state.last_unreadable_tlas_epoch) <= BLAS_GC_UNREACHABLE_EPOCHS)
+        if cur_frame <= BLAS_GC_UNREACHABLE_FRAMES
+            || state.last_readable_tlas_scan_frame == 0
+            || cur_frame.saturating_sub(state.last_readable_tlas_scan_frame) >= BLAS_GC_UNREACHABLE_FRAMES
+            || (state.last_unreadable_tlas_frame > 0
+                && cur_frame.saturating_sub(state.last_unreadable_tlas_frame) <= BLAS_GC_UNREACHABLE_FRAMES)
         {
             return 0;
         }
-        epoch.saturating_sub(BLAS_GC_UNREACHABLE_EPOCHS)
+        cur_frame.saturating_sub(BLAS_GC_UNREACHABLE_FRAMES)
     };
-    state.last_gc_tlas_epoch = epoch;
+    state.last_gc_frame = cur_frame;
     let dead_keys: Vec<u64> = map
         .iter()
         .filter_map(|(&k, e)| {
-            if e.kind != AsKind::Blas || !e.built {
+            if e.kind != AsKind::Blas || !e.built || e.is_static {
                 return None;
             }
             // When sweeping via GPU liveness, only evict BLASes tracked by a valid dense slot
@@ -2719,7 +3095,7 @@ fn sweep_unreachable_blases_in(state: &mut DxrState, map: &mut HashMap<u64, Host
             if use_gpu_liveness && !state.blas_key_to_slot.contains_key(&k) {
                 return None;
             }
-            (e.last_seen_tlas_epoch.load(Ordering::Relaxed) < cutoff).then_some(k)
+            (e.last_seen_frame.load(Ordering::Relaxed) < cutoff).then_some(k)
         })
         .collect();
     let evicted = dead_keys.len();
@@ -2733,22 +3109,22 @@ fn sweep_unreachable_blases_in(state: &mut DxrState, map: &mut HashMap<u64, Host
 }
 
 fn sweep_unreachable_blases(state: &mut DxrState) -> usize {
-    let epoch = state.tlas_build_epoch;
-    if epoch.saturating_sub(state.last_gc_tlas_epoch) < BLAS_GC_SWEEP_INTERVAL_EPOCHS {
+    let cur_frame = crate::frame::current();
+    if cur_frame.saturating_sub(state.last_gc_frame) < BLAS_GC_SWEEP_INTERVAL_FRAMES {
         return 0;
     }
-    let has_gpu = state.last_gpu_liveness_epoch > BLAS_GC_GPU_UNREACHABLE_EPOCHS;
+    let has_gpu = state.last_gpu_liveness_frame > BLAS_GC_GPU_UNREACHABLE_FRAMES;
     let has_cpu = !has_gpu
-        && epoch > BLAS_GC_UNREACHABLE_EPOCHS
-        && state.last_readable_tlas_scan_epoch > 0
-        && epoch.saturating_sub(state.last_readable_tlas_scan_epoch) < BLAS_GC_UNREACHABLE_EPOCHS
-        && !(state.last_unreadable_tlas_epoch > 0
-            && epoch.saturating_sub(state.last_unreadable_tlas_epoch) <= BLAS_GC_UNREACHABLE_EPOCHS);
+        && cur_frame > BLAS_GC_UNREACHABLE_FRAMES
+        && state.last_readable_tlas_scan_frame > 0
+        && cur_frame.saturating_sub(state.last_readable_tlas_scan_frame) < BLAS_GC_UNREACHABLE_FRAMES
+        && !(state.last_unreadable_tlas_frame > 0
+            && cur_frame.saturating_sub(state.last_unreadable_tlas_frame) <= BLAS_GC_UNREACHABLE_FRAMES);
     if !has_gpu && !has_cpu {
         return 0;
     }
     let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
-    sweep_unreachable_blases_in(state, &mut map)
+    sweep_unreachable_blases_in(state, &mut map, cur_frame)
 }
 
 static AS_MAP: OnceLock<RwLock<HashMap<u64, HostAs>>> = OnceLock::new();
@@ -2768,6 +3144,10 @@ fn lock_state() -> std::sync::MutexGuard<'static, Option<DxrState>> {
 
 /// Diagnostic counters: `[dynamic_blas, static_blas, upgraded_static, tlas, copies, skipped, tlas_srvs, upg_geoms, upg_non_opaque, compacted, blas_refits]`.
 static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// Live `SLOT_DXR_NORMALS` pool occupancy and OOM telemetry.
+static NORMALS_GEOM_USED: AtomicU64 = AtomicU64::new(0);
+static NORMALS_DATA_USED: AtomicU64 = AtomicU64::new(0);
+static NORMALS_OOM: AtomicU64 = AtomicU64::new(0);
 const STAT_DYNAMIC_BLAS: usize = 0;
 const STAT_STATIC_BLAS: usize = 1;
 const STAT_UPGRADED_STATIC: usize = 2;
@@ -2830,9 +3210,12 @@ pub(crate) fn log_stats(frames: f64) {
     if cull_masked > 0 {
         CULL_TELEMETRY[1].fetch_add(cull_masked, Ordering::Relaxed);
     }
+    let normals_geom_used = NORMALS_GEOM_USED.load(Ordering::Relaxed);
+    let normals_data_used = NORMALS_DATA_USED.load(Ordering::Relaxed);
+    let normals_oom = NORMALS_OOM.load(Ordering::Relaxed);
     tracing::info!(
         "native DXR per frame: dyn_blas={:.1} refits={:.1} static_blas={:.1} upgraded_static={:.1} compacted={:.1} tlas={:.1} copies={:.1} skipped={:.1} tlas_srvs={:.1} \
-         (instances patched={:.0} missing_blas={:.0} null_blas={:.0} cull_disable={:.0} cull_masked={:.0} cd_mask=0x{:02x} ss_mask=0x{:02x}; resident_as={total_as}; slab_mb={:.1} slab_free_mb={:.1}; upg_geoms={upg_geoms} non_opaque={upg_non_opaque})",
+         (instances patched={:.0} missing_blas={:.0} null_blas={:.0} cull_disable={:.0} cull_masked={:.0} cd_mask=0x{:02x} ss_mask=0x{:02x}; resident_as={total_as}; slab_mb={:.1} slab_free_mb={:.1}; upg_geoms={upg_geoms} non_opaque={upg_non_opaque}; normals_geom_used={normals_geom_used} normals_data_used={normals_data_used} normals_oom={normals_oom})",
         dyn_blas as f64 / frames,
         refits as f64 / frames,
         stat_blas as f64 / frames,
@@ -2876,6 +3259,7 @@ pub(crate) fn ensure_tlas_slot(guest_va: u64, min_bytes: u64) -> Option<(u64, ID
     let host = host()?;
     let mut state_guard = lock_state();
     let state = state_guard.as_mut()?;
+    state.sync_retirement_clocks();
     let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get(&key)
         && entry.kind == AsKind::Tlas
@@ -2903,7 +3287,7 @@ pub(crate) fn ensure_tlas_slot(guest_va: u64, min_bytes: u64) -> Option<(u64, ID
         None
     };
     let generation = state.bump_gen();
-    let cur_epoch = state.tlas_build_epoch;
+    let cur_frame = crate::frame::current().max(1);
     if let Some(old) = map.insert(
         key,
         HostAs {
@@ -2912,6 +3296,7 @@ pub(crate) fn ensure_tlas_slot(guest_va: u64, min_bytes: u64) -> Option<(u64, ID
             gpu_va,
             mirror_tlas,
             kind: AsKind::Tlas,
+            is_static: false,
             flags: 0,
             num_instances: 0,
             built: false,
@@ -2920,7 +3305,7 @@ pub(crate) fn ensure_tlas_slot(guest_va: u64, min_bytes: u64) -> Option<(u64, ID
             update_scratch_bytes: 0,
             consecutive_refits: 0,
             compacted_size: 0,
-            last_seen_tlas_epoch: AtomicU64::new(cur_epoch),
+            last_seen_frame: AtomicU64::new(cur_frame),
             geom_va_hash: 0,
             last_built_source_epoch: 0,
             normals_geom_off: 0,
@@ -2930,6 +3315,7 @@ pub(crate) fn ensure_tlas_slot(guest_va: u64, min_bytes: u64) -> Option<(u64, ID
         },
     ) {
         state.retire_as(&old);
+        state.note_tlas_va_changed(key);
     }
     if !state.pending_empty_tlas.contains(&key) {
         state.pending_empty_tlas.push(key);
@@ -3014,27 +3400,53 @@ pub(crate) fn normals_gpu_va() -> u64 {
 static TLAS_META_SLOTS: Mutex<([u64; victory_shader::emit::DXR_NORMALS_MAX_TLAS as usize], usize)> =
     Mutex::new(([0u64; victory_shader::emit::DXR_NORMALS_MAX_TLAS as usize], 0));
 
-/// Returns the `SLOT_DXR_NORMALS` Region 0 base word (`1 + slot * 16384`) for
-/// `guest_tlas_va`, or `0` for a null/empty TLAS.
-pub(crate) fn tlas_meta_base(guest_tlas_va: u64) -> u32 {
+/// Assigns a `SLOT_DXR_NORMALS` Region 0 base word (`1 + slot * 16384`) inside `slots`.
+/// Returns `(base, Some((slot, evicted_key)))` if an occupied slot had to be evicted.
+fn tlas_meta_base_in(slots: &mut [u64], next: &mut usize, guest_tlas_va: u64) -> (u32, Option<(usize, u64)>) {
     let key = guest_tlas_va & !0xFF;
-    if key == 0 || key == EMPTY_TLAS_KEY {
-        return 0;
+    if key == 0 || key == EMPTY_TLAS_KEY || slots.is_empty() {
+        return (0, None);
     }
-    let mut guard = TLAS_META_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    let (slots, next) = &mut *guard;
     for (idx, &k) in slots.iter().enumerate() {
         if k == key {
-            return 1 + (idx as u32) * victory_shader::emit::DXR_NORMALS_TLAS_STRIDE;
+            return (1 + (idx as u32) * victory_shader::emit::DXR_NORMALS_TLAS_STRIDE, None);
         }
     }
+    let mut evicted = None;
     let slot = slots.iter().position(|&k| k == 0).unwrap_or_else(|| {
         let s = *next % slots.len();
         *next = next.wrapping_add(1);
+        evicted = Some((s, slots[s]));
         s
     });
     slots[slot] = key;
-    1 + (slot as u32) * victory_shader::emit::DXR_NORMALS_TLAS_STRIDE
+    (1 + (slot as u32) * victory_shader::emit::DXR_NORMALS_TLAS_STRIDE, evicted)
+}
+
+/// Returns the `SLOT_DXR_NORMALS` Region 0 base word (`1 + slot * 16384`) for
+/// `guest_tlas_va`, or `0` for a null/empty TLAS.
+pub(crate) fn tlas_meta_base(guest_tlas_va: u64) -> u32 {
+    let (base, evicted) = {
+        let mut guard = TLAS_META_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (slots, next) = &mut *guard;
+        tlas_meta_base_in(slots, next, guest_tlas_va)
+    };
+    if let Some((slot, evicted_key)) = evicted {
+        static EVICTIONS: AtomicU64 = AtomicU64::new(0);
+        let n = EVICTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(64) {
+            tracing::warn!(
+                evictions = n,
+                slot,
+                max_tlas = victory_shader::emit::DXR_NORMALS_MAX_TLAS,
+                old_tlas = format_args!("{evicted_key:#x}"),
+                new_tlas = format_args!("{:#x}", guest_tlas_va & !0xFF),
+                "dxr: TLAS_META_SLOTS exhausted; evicting TLAS normal-map slot and invalidating view caches"
+            );
+        }
+        crate::descriptor::host::invalidate_tlas_meta_base(base);
+    }
+    base
 }
 
 /// Returns a valid 0-instance host empty TLAS `(gpu_va, backing_slab)` so null
@@ -3095,7 +3507,7 @@ const PATCH_ENABLE_STATS: u32 = 0;
 /// to avoid per-thread PCIe atomics against the mapped shared buffer. When `enable_stats == 0`
 /// (release builds), all groupshared barriers and PCIe atomics are skipped.
 const PATCH_INSTANCES_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE), UAV(u2, flags=DATA_VOLATILE), UAV(u3, flags=DATA_VOLATILE)"
 cbuffer Params : register(b0) {
     uint num_instances;
     uint src_offset;
@@ -3275,7 +3687,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 /// geometry's Region 1 pointer entry (`geom_entry_word -> prim_data_off`) on
 /// thread `0` so zero CPU upload or `COPY_DEST` barrier is needed in `record_ops`.
 const BUILD_NORMALS_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), SRV(t2, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 cbuffer Params : register(b0) {
     uint tri_count;
     uint vb_stride;
@@ -3405,18 +3817,25 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// optionally dumps the raw 64-byte TriangleNodes plus 16-byte header to `u1`
 /// for zero-stall async CPU decoding into multi-geometry BLASes.
 ///
-/// Header fields: `dw[3]` = `numElements`, `dw[13]` = `offsetToElements` (bytes).
+/// Header fields: `dw[3]` = `numElements`, `dw[4..10]` = `aabbMin/aabbMax`,
+/// `dw[13]` = `offsetToElements` (bytes), `dw[15]` = OBB/center/scale transform header
+/// (bits 29:24 = 64-entry OBB rotation index, bit 30 = AABB center offset, bit 31 =
+/// power-of-2 per-axis scale exponents in bits 23:0). When `(dw[15] & 0xFF000000) != 0`,
+/// `LeafRehydration` stores vertices in `(M^T * v_obj - center) * scale` space and the
+/// console TLAS encoder composes that transform into `worldToObject`; we invert it here
+/// (`v_obj = M * (v_bvh / scale + center)`) before emitting `out_verts` and `out_nodes`
+/// so host DXR BLASes and normals stay in exact object space.
 /// Each 64-byte TriangleNode stores:
-/// - bytes `0..48`: 4 vertices (`v0..v3`, 3×f32 each)
-/// - `dw[12]`: `GeometryIndexAndFlags` (bit 0 = OPAQUE, bit 7 = tri1 present, bits 31:8 = GeometryIndex)
+/// - bytes `0..48`: 4 vertices (`v0..v3`, 3×f32 each; `v3` is NaN when `tri1` is absent)
+/// - `dw[12]`: `GeometryIndexAndFlags` (bit 0 = OPAQUE, bits 31:8 = GeometryIndex)
 /// - `dw[13]`: `tri0` `PrimitiveIndex`
-/// - `dw[14]`: `tri1` `PrimitiveIndex`
+/// - `dw[14]`: `tri1` `PrimitiveIndex` (`0xFFFFFFFF` when `tri1` is absent)
 /// - `dw[15]`: per-triangle permutation bytes matching `bvh.rs::TRIANGLE_VERTICES`
 ///   (`tri0: [0,1,2]`, `tri1: [1,3,2]`, winding `[first, i, j]` where `first = (3-i-j)&3`).
 /// Unused or out-of-range slots emit degenerate NaN triangles (`0x7FC00000`) which
 /// DXR treats as inactive primitives.
 const EXTRACT_BVH4_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u0), UAV(u1), DescriptorTable(UAV(u0, numDescriptors=4096, space=1))"
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE), DescriptorTable(UAV(u0, numDescriptors=4096, space=1, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))"
 cbuffer Params : register(b0) {
     uint base_lo;
     uint base_hi;
@@ -3428,6 +3847,214 @@ ByteAddressBuffer directory : register(t0);
 RWByteAddressBuffer out_verts : register(u0);
 RWByteAddressBuffer out_nodes : register(u1);
 RWByteAddressBuffer mem[4096] : register(u0, space1);
+
+// 64 orthogonal 3x3 OBB rotation matrices from XboxBvhBuilder (4x4x4 steps of 22.5 deg).
+static const float3 OBB_ROWS[192] = {
+    float3(1.0f, 0.0f, 0.0f),
+    float3(0.0f, 1.0f, 0.0f),
+    float3(0.0f, 0.0f, 1.0f),
+    float3(1.0f, 0.0f, 0.0f),
+    float3(0.0f, 0.923879504f, -0.382683426f),
+    float3(0.0f, 0.382683426f, 0.923879504f),
+    float3(1.0f, 0.0f, 0.0f),
+    float3(0.0f, 0.707106769f, -0.707106769f),
+    float3(0.0f, 0.707106769f, 0.707106769f),
+    float3(1.0f, 0.0f, 0.0f),
+    float3(0.0f, 0.382683426f, -0.923879504f),
+    float3(0.0f, 0.923879504f, 0.382683426f),
+    float3(0.923879504f, 0.0f, 0.382683426f),
+    float3(0.0f, 1.0f, 0.0f),
+    float3(-0.382683426f, 0.0f, 0.923879504f),
+    float3(0.923879504f, 0.0f, 0.382683426f),
+    float3(0.146446601f, 0.923879504f, -0.353553385f),
+    float3(-0.353553385f, 0.382683426f, 0.853553355f),
+    float3(0.923879504f, 0.0f, 0.382683426f),
+    float3(0.270598054f, 0.707106769f, -0.65328145f),
+    float3(-0.270598054f, 0.707106769f, 0.65328145f),
+    float3(0.923879504f, 0.0f, 0.382683426f),
+    float3(0.353553385f, 0.382683426f, -0.853553355f),
+    float3(-0.146446601f, 0.923879504f, 0.353553385f),
+    float3(0.707106769f, 0.0f, 0.707106769f),
+    float3(0.0f, 1.0f, 0.0f),
+    float3(-0.707106769f, 0.0f, 0.707106769f),
+    float3(0.707106769f, 0.0f, 0.707106769f),
+    float3(0.270598054f, 0.923879504f, -0.270598054f),
+    float3(-0.65328145f, 0.382683426f, 0.65328145f),
+    float3(0.707106769f, 0.0f, 0.707106769f),
+    float3(0.49999997f, 0.707106769f, -0.49999997f),
+    float3(-0.49999997f, 0.707106769f, 0.49999997f),
+    float3(0.707106769f, 0.0f, 0.707106769f),
+    float3(0.65328145f, 0.382683426f, -0.65328145f),
+    float3(-0.270598054f, 0.923879504f, 0.270598054f),
+    float3(0.382683426f, 0.0f, 0.923879504f),
+    float3(0.0f, 1.0f, 0.0f),
+    float3(-0.923879504f, 0.0f, 0.382683426f),
+    float3(0.382683426f, 0.0f, 0.923879504f),
+    float3(0.353553385f, 0.923879504f, -0.146446601f),
+    float3(-0.853553355f, 0.382683426f, 0.353553385f),
+    float3(0.382683426f, 0.0f, 0.923879504f),
+    float3(0.65328145f, 0.707106769f, -0.270598054f),
+    float3(-0.65328145f, 0.707106769f, 0.270598054f),
+    float3(0.382683426f, 0.0f, 0.923879504f),
+    float3(0.853553355f, 0.382683426f, -0.353553385f),
+    float3(-0.353553385f, 0.923879504f, 0.146446601f),
+    float3(0.923879504f, -0.382683426f, 0.0f),
+    float3(0.382683426f, 0.923879504f, 0.0f),
+    float3(0.0f, 0.0f, 1.0f),
+    float3(0.923879504f, -0.382683426f, 0.0f),
+    float3(0.353553385f, 0.853553355f, -0.382683426f),
+    float3(0.146446601f, 0.353553385f, 0.923879504f),
+    float3(0.923879504f, -0.382683426f, 0.0f),
+    float3(0.270598054f, 0.65328145f, -0.707106769f),
+    float3(0.270598054f, 0.65328145f, 0.707106769f),
+    float3(0.923879504f, -0.382683426f, 0.0f),
+    float3(0.146446601f, 0.353553385f, -0.923879504f),
+    float3(0.353553385f, 0.853553355f, 0.382683426f),
+    float3(0.853553355f, -0.353553385f, 0.382683426f),
+    float3(0.382683426f, 0.923879504f, 0.0f),
+    float3(-0.353553385f, 0.146446601f, 0.923879504f),
+    float3(0.853553355f, -0.353553385f, 0.382683426f),
+    float3(0.488852382f, 0.797510684f, -0.353553385f),
+    float3(-0.180194125f, 0.488852412f, 0.853553355f),
+    float3(0.853553355f, -0.353553385f, 0.382683426f),
+    float3(0.520598054f, 0.549728036f, -0.65328145f),
+    float3(0.0205980539f, 0.756834865f, 0.65328145f),
+    float3(0.853553355f, -0.353553385f, 0.382683426f),
+    float3(0.473087311f, 0.218254358f, -0.853553355f),
+    float3(0.218254372f, 0.909596026f, 0.353553385f),
+    float3(0.65328145f, -0.270598054f, 0.707106769f),
+    float3(0.382683426f, 0.923879504f, 0.0f),
+    float3(-0.65328145f, 0.270598054f, 0.707106769f),
+    float3(0.65328145f, -0.270598054f, 0.707106769f),
+    float3(0.603553414f, 0.74999994f, -0.270598054f),
+    float3(-0.457106769f, 0.603553355f, 0.65328145f),
+    float3(0.65328145f, -0.270598054f, 0.707106769f),
+    float3(0.732537746f, 0.461939752f, -0.49999997f),
+    float3(-0.191341668f, 0.844623148f, 0.49999997f),
+    float3(0.65328145f, -0.270598054f, 0.707106769f),
+    float3(0.74999994f, 0.103553399f, -0.65328145f),
+    float3(0.103553385f, 0.957106769f, 0.270598054f),
+    float3(0.353553385f, -0.146446601f, 0.923879504f),
+    float3(0.382683426f, 0.923879504f, 0.0f),
+    float3(-0.853553355f, 0.353553385f, 0.382683426f),
+    float3(0.353553385f, -0.146446601f, 0.923879504f),
+    float3(0.680194139f, 0.718254328f, -0.146446601f),
+    float3(-0.642133892f, 0.680194139f, 0.353553385f),
+    float3(0.353553385f, -0.146446601f, 0.923879504f),
+    float3(0.874151409f, 0.40328145f, -0.270598054f),
+    float3(-0.332955301f, 0.90328145f, 0.270598054f),
+    float3(0.353553385f, -0.146446601f, 0.923879504f),
+    float3(0.935027063f, 0.0269126594f, -0.353553385f),
+    float3(0.0269126594f, 0.988852382f, 0.146446601f),
+    float3(0.707106769f, -0.707106769f, 0.0f),
+    float3(0.707106769f, 0.707106769f, 0.0f),
+    float3(0.0f, 0.0f, 1.0f),
+    float3(0.707106769f, -0.707106769f, 0.0f),
+    float3(0.65328145f, 0.65328145f, -0.382683426f),
+    float3(0.270598054f, 0.270598054f, 0.923879504f),
+    float3(0.707106769f, -0.707106769f, 0.0f),
+    float3(0.49999997f, 0.49999997f, -0.707106769f),
+    float3(0.49999997f, 0.49999997f, 0.707106769f),
+    float3(0.707106769f, -0.707106769f, 0.0f),
+    float3(0.270598054f, 0.270598054f, -0.923879504f),
+    float3(0.65328145f, 0.65328145f, 0.382683426f),
+    float3(0.65328145f, -0.65328145f, 0.382683426f),
+    float3(0.707106769f, 0.707106769f, 0.0f),
+    float3(-0.270598054f, 0.270598054f, 0.923879504f),
+    float3(0.65328145f, -0.65328145f, 0.382683426f),
+    float3(0.756834865f, 0.549728036f, -0.353553385f),
+    float3(0.0205980688f, 0.520598054f, 0.853553355f),
+    float3(0.65328145f, -0.65328145f, 0.382683426f),
+    float3(0.691341698f, 0.308658242f, -0.65328145f),
+    float3(0.308658242f, 0.691341698f, 0.65328145f),
+    float3(0.65328145f, -0.65328145f, 0.382683426f),
+    float3(0.520598054f, 0.0205980688f, -0.853553355f),
+    float3(0.549728036f, 0.756834865f, 0.353553385f),
+    float3(0.49999997f, -0.49999997f, 0.707106769f),
+    float3(0.707106769f, 0.707106769f, 0.0f),
+    float3(-0.49999997f, 0.49999997f, 0.707106769f),
+    float3(0.49999997f, -0.49999997f, 0.707106769f),
+    float3(0.844623148f, 0.461939752f, -0.270598054f),
+    float3(-0.191341668f, 0.732537746f, 0.65328145f),
+    float3(0.49999997f, -0.49999997f, 0.707106769f),
+    float3(0.853553295f, 0.146446615f, -0.49999997f),
+    float3(0.146446615f, 0.853553295f, 0.49999997f),
+    float3(0.49999997f, -0.49999997f, 0.707106769f),
+    float3(0.732537746f, -0.191341668f, -0.65328145f),
+    float3(0.461939752f, 0.844623148f, 0.270598054f),
+    float3(0.270598054f, -0.270598054f, 0.923879504f),
+    float3(0.707106769f, 0.707106769f, 0.0f),
+    float3(-0.65328145f, 0.65328145f, 0.382683426f),
+    float3(0.270598054f, -0.270598054f, 0.923879504f),
+    float3(0.90328145f, 0.40328145f, -0.146446601f),
+    float3(-0.332955301f, 0.874151409f, 0.353553385f),
+    float3(0.270598054f, -0.270598054f, 0.923879504f),
+    float3(0.961939692f, 0.0380602479f, -0.270598054f),
+    float3(0.0380602479f, 0.961939692f, 0.270598054f),
+    float3(0.270598054f, -0.270598054f, 0.923879504f),
+    float3(0.874151409f, -0.332955301f, -0.353553385f),
+    float3(0.40328145f, 0.90328145f, 0.146446601f),
+    float3(0.382683426f, -0.923879504f, 0.0f),
+    float3(0.923879504f, 0.382683426f, 0.0f),
+    float3(0.0f, 0.0f, 1.0f),
+    float3(0.382683426f, -0.923879504f, 0.0f),
+    float3(0.853553355f, 0.353553385f, -0.382683426f),
+    float3(0.353553385f, 0.146446601f, 0.923879504f),
+    float3(0.382683426f, -0.923879504f, 0.0f),
+    float3(0.65328145f, 0.270598054f, -0.707106769f),
+    float3(0.65328145f, 0.270598054f, 0.707106769f),
+    float3(0.382683426f, -0.923879504f, 0.0f),
+    float3(0.353553385f, 0.146446601f, -0.923879504f),
+    float3(0.853553355f, 0.353553385f, 0.382683426f),
+    float3(0.353553385f, -0.853553355f, 0.382683426f),
+    float3(0.923879504f, 0.382683426f, 0.0f),
+    float3(-0.146446601f, 0.353553385f, 0.923879504f),
+    float3(0.353553385f, -0.853553355f, 0.382683426f),
+    float3(0.909596026f, 0.218254372f, -0.353553385f),
+    float3(0.218254358f, 0.473087311f, 0.853553355f),
+    float3(0.353553385f, -0.853553355f, 0.382683426f),
+    float3(0.756834865f, 0.0205980539f, -0.65328145f),
+    float3(0.549728036f, 0.520598054f, 0.65328145f),
+    float3(0.353553385f, -0.853553355f, 0.382683426f),
+    float3(0.488852412f, -0.180194125f, -0.853553355f),
+    float3(0.797510684f, 0.488852382f, 0.353553385f),
+    float3(0.270598054f, -0.65328145f, 0.707106769f),
+    float3(0.923879504f, 0.382683426f, 0.0f),
+    float3(-0.270598054f, 0.65328145f, 0.707106769f),
+    float3(0.270598054f, -0.65328145f, 0.707106769f),
+    float3(0.957106769f, 0.103553385f, -0.270598054f),
+    float3(0.103553399f, 0.74999994f, 0.65328145f),
+    float3(0.270598054f, -0.65328145f, 0.707106769f),
+    float3(0.844623148f, -0.191341668f, -0.49999997f),
+    float3(0.461939752f, 0.732537746f, 0.49999997f),
+    float3(0.270598054f, -0.65328145f, 0.707106769f),
+    float3(0.603553355f, -0.457106769f, -0.65328145f),
+    float3(0.74999994f, 0.603553414f, 0.270598054f),
+    float3(0.146446601f, -0.353553385f, 0.923879504f),
+    float3(0.923879504f, 0.382683426f, 0.0f),
+    float3(-0.353553385f, 0.853553355f, 0.382683426f),
+    float3(0.146446601f, -0.353553385f, 0.923879504f),
+    float3(0.988852382f, 0.0269126594f, -0.146446601f),
+    float3(0.0269126594f, 0.935027063f, 0.353553385f),
+    float3(0.146446601f, -0.353553385f, 0.923879504f),
+    float3(0.90328145f, -0.332955301f, -0.270598054f),
+    float3(0.40328145f, 0.874151409f, 0.270598054f),
+    float3(0.146446601f, -0.353553385f, 0.923879504f),
+    float3(0.680194139f, -0.642133892f, -0.353553385f),
+    float3(0.718254328f, 0.680194139f, 0.146446601f),
+};
+
+uint3 untransform_vert(uint3 raw_v, float3 inv_scale, float3 center, uint obb_idx) {
+    float3 p = asfloat(raw_v) * inv_scale + center;
+    if (obb_idx != 0u) {
+        uint row_base = obb_idx * 3u;
+        float3 r0 = OBB_ROWS[row_base + 0u];
+        float3 r1 = OBB_ROWS[row_base + 1u];
+        float3 r2 = OBB_ROWS[row_base + 2u];
+        p = float3(dot(r0, p), dot(r1, p), dot(r2, p));
+    }
+    return asuint(p);
+}
 
 uint load_u32(uint byte_off) {
     uint lo = base_lo + byte_off;
@@ -3508,6 +4135,50 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 w2 = mem[copy].Load4(off + 32u);
     uint4 w3 = mem[copy].Load4(off + 48u);
 
+    uint3 verts[4];
+    verts[0] = uint3(w0.x, w0.y, w0.z);
+    verts[1] = uint3(w0.w, w1.x, w1.y);
+    verts[2] = uint3(w1.z, w1.w, w2.x);
+    verts[3] = uint3(w2.y, w2.z, w2.w);
+
+    uint dw14 = w3.z;
+    uint dw15 = w3.w;
+
+    uint hdr_dw15 = load_u32(60u);
+    if ((hdr_dw15 & 0xFF000000u) != 0u) {
+        float3 inv_scale = float3(1.0f, 1.0f, 1.0f);
+        if ((hdr_dw15 & 0x80000000u) != 0u) {
+            float sx = asfloat((hdr_dw15 << 23u) & 0x7F800000u);
+            float sy = asfloat((hdr_dw15 << 15u) & 0x7F800000u);
+            float sz = asfloat((hdr_dw15 << 7u) & 0x7F800000u);
+            inv_scale = float3(
+                sx != 0.0f ? (1.0f / sx) : 1.0f,
+                sy != 0.0f ? (1.0f / sy) : 1.0f,
+                sz != 0.0f ? (1.0f / sz) : 1.0f
+            );
+        }
+        float3 center = float3(0.0f, 0.0f, 0.0f);
+        if ((hdr_dw15 & 0x40000000u) != 0u) {
+            float3 bmin = float3(asfloat(load_u32(16u)), asfloat(load_u32(20u)), asfloat(load_u32(24u)));
+            float3 bmax = float3(asfloat(load_u32(28u)), asfloat(load_u32(32u)), asfloat(load_u32(36u)));
+            center = float3(
+                (bmin.x > 0.0f || bmax.x < 0.0f) ? (bmin.x + bmax.x) * 0.5f : 0.0f,
+                (bmin.y > 0.0f || bmax.y < 0.0f) ? (bmin.y + bmax.y) * 0.5f : 0.0f,
+                (bmin.z > 0.0f || bmax.z < 0.0f) ? (bmin.z + bmax.z) * 0.5f : 0.0f
+            );
+        }
+        uint obb_idx = (hdr_dw15 >> 24u) & 63u;
+        verts[0] = untransform_vert(verts[0], inv_scale, center, obb_idx);
+        verts[1] = untransform_vert(verts[1], inv_scale, center, obb_idx);
+        verts[2] = untransform_vert(verts[2], inv_scale, center, obb_idx);
+        if (dw14 != 0xFFFFFFFFu) {
+            verts[3] = untransform_vert(verts[3], inv_scale, center, obb_idx);
+        }
+        w0 = uint4(verts[0].x, verts[0].y, verts[0].z, verts[1].x);
+        w1 = uint4(verts[1].y, verts[1].z, verts[2].x, verts[2].y);
+        w2 = uint4(verts[2].z, verts[3].x, verts[3].y, verts[3].z);
+    }
+
     if (node_idx < dump_nodes) {
         uint n_dst = 16u + node_idx * 64u;
         out_nodes.Store4(n_dst + 0u, w0);
@@ -3516,20 +4187,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         out_nodes.Store4(n_dst + 48u, w3);
     }
 
-    uint3 verts[4];
-    verts[0] = uint3(w0.x, w0.y, w0.z);
-    verts[1] = uint3(w0.w, w1.x, w1.y);
-    verts[2] = uint3(w1.z, w1.w, w2.x);
-    verts[3] = uint3(w2.y, w2.z, w2.w);
-
-    uint dw12 = w3.x;
-    uint dw15 = w3.w;
-
     // Triangle 0: TRIANGLE_VERTICES[0] = [0, 1, 2] -> nibbles 0x210
     write_tri(dst0, verts, 0x210u, dw15 & 0xFFu);
 
-    // Triangle 1 (when bit 7 of GeometryIndexAndFlags is set): [1, 3, 2] -> nibbles 0x231
-    if ((dw12 & 0x80u) != 0u) {
+    // Triangle 1 (present whenever dw[14] / prim1 != 0xFFFFFFFF): [1, 3, 2] -> nibbles 0x231
+    if (dw14 != 0xFFFFFFFFu) {
         write_tri(dst1, verts, 0x231u, (dw15 >> 8u) & 0xFFu);
     } else {
         write_nan_tri(dst1);
@@ -4145,7 +4807,14 @@ pub(crate) fn prepare_list_op(list: &HostList, op: &DxrOp) {
                 }
             }
         }
-        DxrOp::CopyAs { .. } | DxrOp::ExtractStaticBlas { .. } => {}
+        DxrOp::CopyAs { .. } => {}
+        DxrOp::ExtractStaticBlas { dest_va, size_bytes } => {
+            let key = *dest_va & !0xFF;
+            if key != 0 {
+                let map_bytes = probe_bvh_bounds(key, *size_bytes).map_or(256 << 10, |(bytes, _)| bytes);
+                crate::memory::premap_range(list, key, map_bytes);
+            }
+        }
     }
 }
 
@@ -4175,6 +4844,11 @@ pub(crate) fn record_submission(
 
     let mut state_guard = lock_state();
     let state = state_guard.as_mut()?;
+    state.sync_retirement_clocks();
+    let completed_direct = host.direct_fence_completed();
+    let completed_dxr = host.dxr_fence_completed();
+    let completed_present = advance_completed_present_frame(completed_direct);
+    state.drain_retired_all(completed_present, completed_direct, completed_dxr);
     let use_compute = host.dxr_async_compute();
     let mut sub = state.take_submission();
     sub.async_batches.clear();
@@ -4255,6 +4929,7 @@ pub(crate) fn record_submission(
                         after_run: None,
                         lists: vec![Some(init_list)],
                         blocks_direct_shaders: true,
+                        writes_normals: false,
                         wrote_guest_postbuild: false,
                     });
                 } else {
@@ -4263,7 +4938,7 @@ pub(crate) fn record_submission(
             }
 
             let mut bg_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
-            let mut bg_inited_normals = false;
+            let mut bg_wrote_normals = false;
 
             if !state.pending_readback_requeue.is_empty()
                 && let Some(rb_list) = record_requeued_readbacks(host, state, &mut sub, run, use_compute)
@@ -4278,12 +4953,12 @@ pub(crate) fn record_submission(
 
             let normals_was_uninit = state.normals_init_needed;
             if !state.pending_static_upgrades.is_empty()
-                && let Some(upg_list) =
+                && let Some((upg_list, wrote_normals)) =
                     record_static_upgrades(host, &device5, state, &mut sub, use_compute)
             {
                 had_static_activity = true;
-                if normals_was_uninit && !state.normals_init_needed {
-                    bg_inited_normals = true;
+                if wrote_normals || (normals_was_uninit && !state.normals_init_needed) {
+                    bg_wrote_normals = true;
                 }
                 if use_compute {
                     bg_lists.push(Some(upg_list));
@@ -4292,10 +4967,12 @@ pub(crate) fn record_submission(
                 }
             }
 
+            let mut ran_compactions = false;
             if !state.pending_compactions.is_empty()
                 && let Some(cmp_list) = record_static_compactions(host, state, &mut sub, use_compute)
             {
                 had_static_activity = true;
+                ran_compactions = true;
                 if use_compute {
                     bg_lists.push(Some(cmp_list));
                 } else {
@@ -4303,11 +4980,30 @@ pub(crate) fn record_submission(
                 }
             }
 
+            let mut bg_defragged = false;
+            if !ran_compactions
+                && slab_defrag_enabled()
+                && let Some(defrag_list) = record_slab_defrag(host, state, &mut sub, use_compute)
+            {
+                had_static_activity = true;
+                bg_defragged = true;
+                if use_compute {
+                    bg_lists.push(Some(defrag_list));
+                } else {
+                    new_lists.push(Some(defrag_list));
+                }
+            }
+
             if !bg_lists.is_empty() {
+                let (mut blocks_direct_shaders, writes_normals) = bg_batch_sync_flags(bg_wrote_normals);
+                if bg_defragged {
+                    blocks_direct_shaders = true;
+                }
                 sub.async_batches.push(DxrAsyncBatch {
                     after_run: None,
                     lists: bg_lists,
-                    blocks_direct_shaders: bg_inited_normals,
+                    blocks_direct_shaders,
+                    writes_normals,
                     wrote_guest_postbuild: false,
                 });
             }
@@ -4336,13 +5032,12 @@ pub(crate) fn record_submission(
         {
             if use_compute {
                 let inited_normals = normals_was_uninit && !state.normals_init_needed;
-                let blocks_direct_shaders = inited_normals
+                let writes_normals = inited_normals
                     || ops.iter().any(|op| {
-                        matches!(
-                            op,
-                            DxrOp::BuildBlas { .. } | DxrOp::BuildTlas { .. } | DxrOp::CopyAs { .. }
-                        )
+                        matches!(op, DxrOp::BuildBlas { .. } | DxrOp::BuildTlas { .. })
                     });
+                let blocks_direct_shaders = writes_normals
+                    || ops.iter().any(|op| matches!(op, DxrOp::CopyAs { .. }));
                 let wrote_guest_postbuild = ops.iter().any(|op| match op {
                     DxrOp::BuildBlas { postbuild, .. } | DxrOp::BuildTlas { postbuild, .. } => {
                         !postbuild.is_empty()
@@ -4353,6 +5048,7 @@ pub(crate) fn record_submission(
                     after_run: Some(i),
                     lists: vec![Some(cmd)],
                     blocks_direct_shaders,
+                    writes_normals,
                     wrote_guest_postbuild,
                 });
             } else {
@@ -4369,6 +5065,7 @@ pub(crate) fn record_submission(
         sub.readback_cap = 0;
         sub.compact_queries.clear();
         sub.blas_epoch_readback_epoch = 0;
+        sub.blas_epoch_readback_frame = 0;
         sub.blas_epoch_readback_full = false;
         sub.kept.clear();
         sub.kept_shadows.clear();
@@ -4383,6 +5080,9 @@ pub(crate) fn record_submission(
         if state.free_submissions.len() < MAX_FREE_SUBS {
             state.free_submissions.push(sub);
         }
+        let tlas_invs = std::mem::take(&mut state.pending_tlas_invalidations);
+        drop(state_guard);
+        flush_tlas_invalidations(tlas_invs);
         return None;
     }
 
@@ -4402,7 +5102,18 @@ pub(crate) fn record_submission(
         *lists = new_lists;
         *firsts = new_firsts;
     }
+    let tlas_invs = std::mem::take(&mut state.pending_tlas_invalidations);
+    drop(state_guard);
+    flush_tlas_invalidations(tlas_invs);
     Some(sub)
+}
+
+/// Computes `(blocks_direct_shaders, writes_normals)` for a pre-run async `bg_lists` batch:
+/// any write to `normals_gpu` forces both `ComputeQ` to wait on `DirectQ` before writing and
+/// `DirectQ` to wait on `dxr_fence` before reading `t251` (`CS_RaytracingResolve`).
+#[inline]
+const fn bg_batch_sync_flags(wrote_normals: bool) -> (bool, bool) {
+    (wrote_normals, wrote_normals)
 }
 
 /// Drains Frame-0 static BLASes whose node readback overflowed an earlier burst
@@ -4674,7 +5385,7 @@ fn decode_pipeline() -> &'static DecodePipeline {
                             for upg in decoded {
                                 if state.pending_static_upgrades.len() < MAX_PENDING_UPGRADES {
                                     state.pending_static_upgrades.push_back(upg);
-                                } else if overflow.len() < MAX_OVERFLOW_UPGRADES {
+                                } else {
                                     overflow.push_back(upg);
                                 }
                             }
@@ -4729,8 +5440,10 @@ pub(crate) fn finish_submission(mut sub: DxrSubmission) {
     sub.readback_cap = 0;
     let compact_queries = std::mem::take(&mut sub.compact_queries);
     let blas_epoch_rb_epoch = sub.blas_epoch_readback_epoch;
+    let blas_epoch_rb_frame = sub.blas_epoch_readback_frame;
     let blas_epoch_rb_full = sub.blas_epoch_readback_full;
     sub.blas_epoch_readback_epoch = 0;
+    sub.blas_epoch_readback_frame = 0;
     sub.blas_epoch_readback_full = false;
     let completed_sub_seq = sub.sub_seq;
     let completed_tlas_epoch = sub.tlas_epoch;
@@ -4859,32 +5572,19 @@ pub(crate) fn finish_submission(mut sub: DxrSubmission) {
     // asynchronously on `victory-bury` so `victory-relay` never stalls on COM drops.
     sub.trim_pooled(completed_sub_seq);
 
+    let completed_direct_fence = host().map_or(u64::MAX, Host::direct_fence_completed);
     let completed_dxr_fence = host().map_or(u64::MAX, Host::dxr_fence_completed);
+    let completed_present_frame = advance_completed_present_frame(completed_direct_fence);
     let mut guard = DXR_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = guard.as_mut() else {
         return;
     };
+    state.sync_retirement_clocks();
     state.completed_sub_seq = state.completed_sub_seq.max(completed_sub_seq);
     state.completed_tlas_epoch = state.completed_tlas_epoch.max(completed_tlas_epoch);
-    state.slabs.drain_retired(
-        state.completed_tlas_epoch,
-        state.completed_sub_seq,
-        completed_dxr_fence,
-    );
-    state.slabs.reclaim_empty_slabs();
-    state.geom_pool.drain_retired(
-        state.completed_tlas_epoch,
-        state.completed_sub_seq,
-        completed_dxr_fence,
-    );
-    state.data_pool.drain_retired(
-        state.completed_tlas_epoch,
-        state.completed_sub_seq,
-        completed_dxr_fence,
-    );
-    state.drain_retired_epoch_slots(
-        state.completed_tlas_epoch,
-        state.completed_sub_seq,
+    state.drain_retired_all(
+        completed_present_frame,
+        completed_direct_fence,
         completed_dxr_fence,
     );
     if let Some(cull_epochs) = gpu_cull_epochs {
@@ -4892,7 +5592,7 @@ pub(crate) fn finish_submission(mut sub: DxrSubmission) {
     }
     if let Some(blas_epochs) = gpu_blas_epochs {
         let map = as_map().read().unwrap_or_else(|e| e.into_inner());
-        merge_gpu_blas_epochs_in(state, &map, blas_epoch_rb_epoch, &blas_epochs);
+        merge_gpu_blas_epochs_in(state, &map, blas_epoch_rb_frame, &blas_epochs);
     }
     sweep_unreachable_blases(state);
     for item in new_compactions {
@@ -4910,50 +5610,78 @@ pub(crate) fn finish_submission(mut sub: DxrSubmission) {
     }
 }
 
-/// Drains up to `MAX_UPGRADES_PER_SUB` decoded multi-geometry static BLAS upgrades
-/// and builds them into host AS slabs, updating `AS_MAP` and the GPU BLAS hash table.
+/// Drains decoded static BLAS work from `pending_static_upgrades`:
+/// - Multi-geometry / non-opaque / reordered BLASes (`needs_blas_rebuild == true`) are rebuilt
+///   into fresh host AS slabs with their octahedral normals uploaded to `SLOT_DXR_NORMALS`.
+/// - Single-geometry opaque sequential BLASes (`needs_blas_rebuild == false`) skip AS rebuild
+///   entirely and upload only their packed octahedral normals into Region 2 (direct 2-level
+///   shader fast path), updating `AS_MAP` and the GPU BLAS hash table in place.
 fn record_static_upgrades(
     host: &Host,
     device5: &ID3D12Device5,
     state: &mut DxrState,
     sub: &mut DxrSubmission,
     use_compute: bool,
-) -> Option<ID3D12CommandList> {
-    let mut batch: Vec<(PendingStaticUpgrade, u64)> = Vec::new();
+) -> Option<(ID3D12CommandList, bool)> {
+    let mut rebuild_batch: Vec<(PendingStaticUpgrade, u64)> = Vec::new();
+    let mut normals_only_batch: Vec<PendingStaticUpgrade> = Vec::new();
     let mut batch_bytes = 0u64;
+    let mut normals_only_bytes = 0u64;
     {
         let map = as_map().read().unwrap_or_else(|e| e.into_inner());
-        while batch.len() < MAX_UPGRADES_PER_SUB {
+        loop {
             let Some(front) = state.pending_static_upgrades.front() else {
                 break;
             };
-            let vert_bytes = (front.vertices.len() as u64).saturating_mul(12);
-            let aligned_off = batch_bytes.next_multiple_of(16);
-            let next_bytes = aligned_off.saturating_add(vert_bytes);
-            if !batch.is_empty() && next_bytes > MAX_UPGRADE_BATCH_BYTES {
-                break;
+            if front.needs_blas_rebuild {
+                if rebuild_batch.len() >= MAX_UPGRADES_PER_SUB {
+                    break;
+                }
+                let vert_bytes = (front.vertices.len() as u64).saturating_mul(12);
+                let aligned_off = batch_bytes.next_multiple_of(16);
+                let next_bytes = aligned_off.saturating_add(vert_bytes);
+                if !rebuild_batch.is_empty() && next_bytes > MAX_UPGRADE_BATCH_BYTES {
+                    break;
+                }
+                let Some(upg) = state.pending_static_upgrades.pop_front() else {
+                    break;
+                };
+                let still_current = map
+                    .get(&upg.guest_key)
+                    .is_some_and(|e| e.generation == upg.generation);
+                if !still_current || upg.geometries.is_empty() || upg.vertices.is_empty() {
+                    continue;
+                }
+                rebuild_batch.push((upg, aligned_off));
+                batch_bytes = next_bytes;
+            } else {
+                if normals_only_batch.len() >= MAX_NORMALS_ONLY_PER_SUB {
+                    break;
+                }
+                let n_bytes = (front.normals_data.len() as u64).saturating_mul(4);
+                let next_n_bytes = normals_only_bytes.saturating_add(n_bytes);
+                if !normals_only_batch.is_empty() && next_n_bytes > MAX_UPGRADE_BATCH_BYTES {
+                    break;
+                }
+                let Some(upg) = state.pending_static_upgrades.pop_front() else {
+                    break;
+                };
+                let still_current = map
+                    .get(&upg.guest_key)
+                    .is_some_and(|e| e.kind == AsKind::Blas && e.generation == upg.generation);
+                if !still_current || upg.normals_data.is_empty() {
+                    continue;
+                }
+                normals_only_batch.push(upg);
+                normals_only_bytes = next_n_bytes;
             }
-            let Some(upg) = state.pending_static_upgrades.pop_front() else {
-                break;
-            };
-            let still_current = map
-                .get(&upg.guest_key)
-                .is_some_and(|e| e.generation == upg.generation);
-            if !still_current || upg.geometries.is_empty() || upg.vertices.is_empty() {
-                continue;
-            }
-            batch.push((upg, aligned_off));
-            batch_bytes = next_bytes;
         }
     }
-    if batch.is_empty() || batch_bytes == 0 {
+    if (rebuild_batch.is_empty() || batch_bytes == 0) && normals_only_batch.is_empty() {
         wake_decode_worker();
         return None;
     }
     wake_decode_worker();
-
-    let (upload_buf, upload_ptr) = sub.ensure_upgrade_upload(host, batch_bytes)?;
-    let (verts_buf, verts_gpu) = sub.ensure_upgrade_verts(host, batch_bytes)?;
 
     let build_flags = static_blas_build_flags();
     struct PreparedUpgrade {
@@ -4964,85 +5692,101 @@ fn record_static_upgrades(
         geom_table: Vec<u32>,
         normals_data: Vec<u32>,
     }
-    let mut prepared = Vec::with_capacity(batch.len());
+    let mut prepared = Vec::with_capacity(rebuild_batch.len());
     let mut max_scratch = AS_ALIGN;
     let mut sum_scratch = 0u64;
-    for (upg, batch_off) in batch {
-        let byte_len = upg.vertices.len() * 12;
-        // SAFETY: `upload_ptr` is mapped for at least `batch_bytes >= batch_off + byte_len`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                upg.vertices.as_ptr().cast::<u8>(),
-                upload_ptr.add(batch_off as usize),
-                byte_len,
-            );
-        }
-        let base_gpu = verts_gpu + batch_off;
-        let mut host_geoms = Vec::with_capacity(upg.geometries.len());
-        for g in &upg.geometries {
-            let flags = static_geom_flags(g.opaque);
-            let (start_addr, stride) = if g.vert_count > 0 {
-                (base_gpu + u64::from(g.vert_offset) * 12, 12u64)
-            } else {
-                (0, 0)
-            };
-            host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
-                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                Flags: flags,
-                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                        Transform3x4: 0,
-                        IndexFormat: DXGI_FORMAT_UNKNOWN,
-                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                        IndexCount: 0,
-                        VertexCount: g.vert_count,
-                        IndexBuffer: 0,
-                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                            StartAddress: start_addr,
-                            StrideInBytes: stride,
+    let mut verts_pair: Option<(ID3D12Resource, ID3D12Resource)> = None;
+    if !rebuild_batch.is_empty() && batch_bytes > 0 {
+        if let (Some((upload_buf, upload_ptr)), Some((verts_buf, verts_gpu))) = (
+            sub.ensure_upgrade_upload(host, batch_bytes),
+            sub.ensure_upgrade_verts(host, batch_bytes),
+        ) {
+            for (upg, batch_off) in rebuild_batch {
+                let byte_len = upg.vertices.len() * 12;
+                // SAFETY: `upload_ptr` is mapped for at least `batch_bytes >= batch_off + byte_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        upg.vertices.as_ptr().cast::<u8>(),
+                        upload_ptr.add(batch_off as usize),
+                        byte_len,
+                    );
+                }
+                let base_gpu = verts_gpu + batch_off;
+                let mut host_geoms = Vec::with_capacity(upg.geometries.len());
+                for g in &upg.geometries {
+                    let flags = static_geom_flags(g.opaque);
+                    let (start_addr, stride) = if g.vert_count > 0 {
+                        (base_gpu + u64::from(g.vert_offset) * 12, 12u64)
+                    } else {
+                        (0, 0)
+                    };
+                    host_geoms.push(D3D12_RAYTRACING_GEOMETRY_DESC {
+                        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                        Flags: flags,
+                        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                                Transform3x4: 0,
+                                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                                IndexCount: 0,
+                                VertexCount: g.vert_count,
+                                IndexBuffer: 0,
+                                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                                    StartAddress: start_addr,
+                                    StrideInBytes: stride,
+                                },
+                            },
                         },
+                    });
+                }
+                let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                    Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                    Flags: build_flags,
+                    NumDescs: host_geoms.len() as u32,
+                    DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                    Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                        pGeometryDescs: host_geoms.as_ptr(),
                     },
-                },
-            });
+                };
+                let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                // SAFETY: valid device5 and `host_geoms` alive through call.
+                unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut pre) };
+                if pre.ResultDataMaxSizeInBytes == 0 {
+                    continue;
+                }
+                let scratch_bytes = pre.ScratchDataSizeInBytes.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
+                max_scratch = max_scratch.max(scratch_bytes);
+                sum_scratch = sum_scratch.saturating_add(scratch_bytes);
+                // Reuse pre-packed octahedral normals computed off-thread on `victory-dxr-decode` (`ARCH-14`).
+                prepared.push(PreparedUpgrade {
+                    guest_key: upg.guest_key,
+                    host_geoms,
+                    result_bytes: pre.ResultDataMaxSizeInBytes,
+                    scratch_bytes,
+                    geom_table: upg.geom_table,
+                    normals_data: upg.normals_data,
+                });
+            }
+            if !prepared.is_empty() {
+                verts_pair = Some((upload_buf, verts_buf));
+            }
         }
-        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: build_flags,
-            NumDescs: host_geoms.len() as u32,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                pGeometryDescs: host_geoms.as_ptr(),
-            },
-        };
-        let mut pre = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: valid device5 and `host_geoms` alive through call.
-        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut pre) };
-        if pre.ResultDataMaxSizeInBytes == 0 {
-            continue;
-        }
-        let scratch_bytes = pre.ScratchDataSizeInBytes.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
-        max_scratch = max_scratch.max(scratch_bytes);
-        sum_scratch = sum_scratch.saturating_add(scratch_bytes);
-        // Reuse pre-packed octahedral normals computed off-thread on `victory-dxr-decode` (`ARCH-14`).
-        prepared.push(PreparedUpgrade {
-            guest_key: upg.guest_key,
-            host_geoms,
-            result_bytes: pre.ResultDataMaxSizeInBytes,
-            scratch_bytes,
-            geom_table: upg.geom_table,
-            normals_data: upg.normals_data,
-        });
     }
-    if prepared.is_empty() {
+    if prepared.is_empty() && normals_only_batch.is_empty() {
         return None;
     }
 
     let normals_gpu_buf = state.ensure_normals_gpu(host).map(|(b, _)| b);
+    if prepared.is_empty() && normals_gpu_buf.is_none() {
+        return None;
+    }
 
     // Allocate fresh slab slices + normals table slices and swap into `AS_MAP` in one batched write lock,
     // deferring reclamation of replaced Frame-0 slices until 2 TLAS epochs complete.
     let mut built_items: Vec<(usize, u64, u64, u64, u64, u32, u32)> =
         Vec::with_capacity(prepared.len());
+    let mut normals_only_updates: Vec<(u64, u64, u32)> =
+        Vec::with_capacity(normals_only_batch.len());
     let mut normal_copies: Vec<(u64, u64, u64)> = Vec::new();
     let mut normals_upload_words: Vec<u32> = Vec::new();
     if normals_gpu_buf.is_some() && state.normals_init_needed {
@@ -5050,7 +5794,7 @@ fn record_static_upgrades(
         normals_upload_words.push(victory_shader::emit::DXR_NORMALS_FALLBACK);
     }
     {
-        let cur_epoch = state.tlas_build_epoch;
+        let cur_frame = crate::frame::current().max(1);
         let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
         for (idx, item) in prepared.iter().enumerate() {
             // Allocate a fresh transient slab slice so any already-built TLAS tracing the
@@ -5067,8 +5811,17 @@ fn record_static_upgrades(
             {
                 let gl = item.geom_table.len() as u32;
                 let dl = item.normals_data.len() as u32;
-                if let (Some(go), Some(doff)) = (state.geom_pool.alloc(gl), state.data_pool.alloc(dl))
-                {
+                let direct_single = gl == 1 && item.geom_table[0] == 0;
+                if direct_single {
+                    if let Some((go, doff)) = state.alloc_normals_slices(0, dl) {
+                        let src_d = (normals_upload_words.len() as u64) * 4;
+                        normals_upload_words.extend_from_slice(&item.normals_data);
+                        normal_copies.push((u64::from(doff) * 4, src_d, u64::from(dl) * 4));
+                        (go, 0, doff, dl)
+                    } else {
+                        (0, 0, 0, 0)
+                    }
+                } else if let Some((go, doff)) = state.alloc_normals_slices(gl, dl) {
                     let src_g = (normals_upload_words.len() as u64) * 4;
                     for &rel in &item.geom_table {
                         normals_upload_words.push(if rel == u32::MAX { 0 } else { doff + rel });
@@ -5092,6 +5845,7 @@ fn record_static_upgrades(
                 gpu_va,
                 mirror_tlas: None,
                 kind: AsKind::Blas,
+                is_static: true,
                 flags: build_flags.0 as u32,
                 num_instances: 0,
                 built: true,
@@ -5100,7 +5854,7 @@ fn record_static_upgrades(
                 update_scratch_bytes: 0,
                 consecutive_refits: 0,
                 compacted_size: 0,
-                last_seen_tlas_epoch: AtomicU64::new(cur_epoch),
+                last_seen_frame: AtomicU64::new(cur_frame),
                 geom_va_hash: 0,
                 last_built_source_epoch: 0,
                 normals_geom_off: ng_off,
@@ -5113,8 +5867,42 @@ fn record_static_upgrades(
             }
             built_items.push((idx, item.guest_key, gpu_va, generation, slice_size, ng_off, nd_off));
         }
+
+        if normals_gpu_buf.is_some() {
+            let barrier = state.retire_barrier();
+            for upg in &normals_only_batch {
+                let Some(entry) = map
+                    .get_mut(&upg.guest_key)
+                    .filter(|e| e.kind == AsKind::Blas && e.generation == upg.generation)
+                else {
+                    continue;
+                };
+                let dl = upg.normals_data.len() as u32;
+                let Some((go, doff)) = state.alloc_normals_slices(0, dl) else {
+                    continue;
+                };
+                if entry.normals_geom_len > 0 {
+                    state
+                        .geom_pool
+                        .retire(entry.normals_geom_off, entry.normals_geom_len, barrier);
+                }
+                if entry.normals_data_len > 0 {
+                    state
+                        .data_pool
+                        .retire(entry.normals_data_off, entry.normals_data_len, barrier);
+                }
+                entry.normals_geom_off = go;
+                entry.normals_geom_len = 0;
+                entry.normals_data_off = doff;
+                entry.normals_data_len = dl;
+                let src_d = (normals_upload_words.len() as u64) * 4;
+                normals_upload_words.extend_from_slice(&upg.normals_data);
+                normal_copies.push((u64::from(doff) * 4, src_d, u64::from(dl) * 4));
+                normals_only_updates.push((upg.guest_key, entry.gpu_va, go));
+            }
+        }
     }
-    if built_items.is_empty() {
+    if built_items.is_empty() && normals_only_updates.is_empty() {
         return None;
     }
 
@@ -5136,11 +5924,22 @@ fn record_static_upgrades(
     } else {
         None
     };
+    if built_items.is_empty() && normals_upload.is_none() {
+        return None;
+    }
 
-    let want_scratch = sum_scratch.min(MAX_POOLED_SCRATCH_BYTES).max(max_scratch);
-    let (scratch_buf, scratch_gpu, scratch_cap) = sub.ensure_scratch(host, want_scratch)?;
-    let scratch_id = scratch_buf.as_raw() as usize;
-    let compact_info = if compact_static_blas() && sub.compact_queries.len() < COMPACT_INFO_SLOTS {
+    let scratch_info = if !built_items.is_empty() {
+        let want_scratch = sum_scratch.min(MAX_POOLED_SCRATCH_BYTES).max(max_scratch);
+        let (scratch_buf, scratch_gpu, scratch_cap) = sub.ensure_scratch(host, want_scratch)?;
+        let scratch_id = scratch_buf.as_raw() as usize;
+        Some((scratch_id, scratch_gpu, scratch_cap))
+    } else {
+        None
+    };
+    let compact_info = if !built_items.is_empty()
+        && compact_static_blas()
+        && sub.compact_queries.len() < COMPACT_INFO_SLOTS
+    {
         sub.ensure_compact_info(host)
     } else {
         None
@@ -5163,7 +5962,6 @@ fn record_static_upgrades(
             list.Reset(&allocator, None)?;
             #[cfg(feature = "diagnostics")]
             let t_start = timing.as_ref().and_then(|(h, _)| sub.stamp(&list, h));
-            list.CopyBufferRegion(&verts_buf, 0, &upload_buf, 0, batch_bytes);
             if let (Some(n_dst), Some(n_src)) = (&normals_gpu_buf, &normals_upload) {
                 for &(dst_off, src_off, len) in &normal_copies {
                     list.CopyBufferRegion(n_dst, dst_off, n_src, src_off, len);
@@ -5181,114 +5979,119 @@ fn record_static_upgrades(
                     use_compute,
                 );
             }
-            emit_dxr_buffer_barrier(
-                &list,
-                list7.as_ref(),
-                &verts_buf,
-                D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                D3D12_BARRIER_ACCESS_COPY_DEST,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                use_compute,
-            );
-            if let Some((uav_buf, _, _)) = &compact_info {
+            if let (Some((upload_buf, verts_buf)), Some((scratch_id, scratch_gpu, scratch_cap))) =
+                (&verts_pair, scratch_info)
+            {
+                list.CopyBufferRegion(verts_buf, 0, upload_buf, 0, batch_bytes);
+                emit_dxr_buffer_barrier(
+                    &list,
+                    list7.as_ref(),
+                    verts_buf,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    use_compute,
+                );
+                if let Some((uav_buf, _, _)) = &compact_info {
+                    emit_dxr_buffer_legacy_only(
+                        &list,
+                        list7.as_ref(),
+                        uav_buf,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    );
+                }
+                for &(idx, guest_key, gpu_va, generation, slice_size, _, _) in &built_items {
+                    let item = &prepared[idx];
+                    let (need_barrier, scratch_off) =
+                        scratch_batch.alloc(scratch_id, scratch_cap, item.scratch_bytes, gpu_va, 0);
+                    if need_barrier {
+                        emit_as_build_barrier(&list, list7.as_ref(), use_compute);
+                    }
+                    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                        Flags: build_flags,
+                        NumDescs: item.host_geoms.len() as u32,
+                        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                            pGeometryDescs: item.host_geoms.as_ptr(),
+                        },
+                    };
+                    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: gpu_va,
+                        Inputs: inputs,
+                        SourceAccelerationStructureData: 0,
+                        ScratchAccelerationStructureData: scratch_gpu + scratch_off,
+                    };
+                    let postbuild = if let Some((_, uav_gpu, _)) = &compact_info
+                        && first_slot + new_queries.len() < COMPACT_INFO_SLOTS
+                    {
+                        let slot = (first_slot + new_queries.len()) as u32;
+                        new_queries.push(CompactQueryRecord {
+                            guest_key,
+                            generation,
+                            uncompacted_size: slice_size,
+                            slot,
+                            auto_compact: true,
+                        });
+                        Some([D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                            DestBuffer: uav_gpu + u64::from(slot) * 8,
+                            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                        }])
+                    } else {
+                        None
+                    };
+                    list4.BuildRaytracingAccelerationStructure(
+                        &desc,
+                        postbuild.as_ref().map(|p| p.as_slice()),
+                    );
+                }
+                scratch_batch.flush(&list, list7.as_ref(), use_compute);
+                if let Some((uav_buf, _, rb_buf)) = &compact_info {
+                    if !new_queries.is_empty() {
+                        emit_dxr_buffer_barrier(
+                            &list,
+                            list7.as_ref(),
+                            uav_buf,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            use_compute,
+                        );
+                        let off = (first_slot as u64) * 8;
+                        let len = (new_queries.len() as u64) * 8;
+                        list.CopyBufferRegion(rb_buf, off, uav_buf, off, len);
+                        emit_dxr_buffer_legacy_only(
+                            &list,
+                            list7.as_ref(),
+                            uav_buf,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        );
+                    } else {
+                        emit_dxr_buffer_legacy_only(
+                            &list,
+                            list7.as_ref(),
+                            uav_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        );
+                    }
+                }
                 emit_dxr_buffer_legacy_only(
                     &list,
                     list7.as_ref(),
-                    uav_buf,
+                    verts_buf,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 );
             }
-            for &(idx, guest_key, gpu_va, generation, slice_size, _, _) in &built_items {
-                let item = &prepared[idx];
-                let (need_barrier, scratch_off) =
-                    scratch_batch.alloc(scratch_id, scratch_cap, item.scratch_bytes, gpu_va, 0);
-                if need_barrier {
-                    emit_as_build_barrier(&list, list7.as_ref(), use_compute);
-                }
-                let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                    Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: build_flags,
-                    NumDescs: item.host_geoms.len() as u32,
-                    DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                    Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                        pGeometryDescs: item.host_geoms.as_ptr(),
-                    },
-                };
-                let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-                    DestAccelerationStructureData: gpu_va,
-                    Inputs: inputs,
-                    SourceAccelerationStructureData: 0,
-                    ScratchAccelerationStructureData: scratch_gpu + scratch_off,
-                };
-                let postbuild = if let Some((_, uav_gpu, _)) = &compact_info
-                    && first_slot + new_queries.len() < COMPACT_INFO_SLOTS
-                {
-                    let slot = (first_slot + new_queries.len()) as u32;
-                    new_queries.push(CompactQueryRecord {
-                        guest_key,
-                        generation,
-                        uncompacted_size: slice_size,
-                        slot,
-                        auto_compact: true,
-                    });
-                    Some([D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                        DestBuffer: uav_gpu + u64::from(slot) * 8,
-                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                    }])
-                } else {
-                    None
-                };
-                list4.BuildRaytracingAccelerationStructure(
-                    &desc,
-                    postbuild.as_ref().map(|p| p.as_slice()),
-                );
-            }
-            scratch_batch.flush(&list, list7.as_ref(), use_compute);
-            if let Some((uav_buf, _, rb_buf)) = &compact_info {
-                if !new_queries.is_empty() {
-                    emit_dxr_buffer_barrier(
-                        &list,
-                        list7.as_ref(),
-                        uav_buf,
-                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                        D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        use_compute,
-                    );
-                    let off = (first_slot as u64) * 8;
-                    let len = (new_queries.len() as u64) * 8;
-                    list.CopyBufferRegion(rb_buf, off, uav_buf, off, len);
-                    emit_dxr_buffer_legacy_only(
-                        &list,
-                        list7.as_ref(),
-                        uav_buf,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    );
-                } else {
-                    emit_dxr_buffer_legacy_only(
-                        &list,
-                        list7.as_ref(),
-                        uav_buf,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    );
-                }
-            }
-            emit_dxr_buffer_legacy_only(
-                &list,
-                list7.as_ref(),
-                &verts_buf,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            );
             #[cfg(feature = "diagnostics")]
             if let Some((h, rb)) = timing.as_ref() {
                 let t_end = sub.stamp(&list, h);
@@ -5317,21 +6120,29 @@ fn record_static_upgrades(
     for &(_, guest_key, host_va, _, _, ng_off, _) in &built_items {
         state.insert_blas_hash(guest_key, host_va, ng_off);
     }
-    let upg_geoms: u64 = built_items
-        .iter()
-        .map(|&(idx, _, _, _, _, _, _)| prepared[idx].host_geoms.len() as u64)
-        .sum();
-    let upg_non_opaque: u64 = built_items
-        .iter()
-        .flat_map(|&(idx, _, _, _, _, _, _)| prepared[idx].host_geoms.iter())
-        .filter(|g| (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0)
-        .count() as u64;
-    STATS[STAT_UPG_GEOMS].fetch_add(upg_geoms, Ordering::Relaxed);
-    STATS[STAT_UPG_NON_OPAQUE].fetch_add(upg_non_opaque, Ordering::Relaxed);
-    STATS[STAT_UPGRADED_STATIC].fetch_add(built_items.len() as u64, Ordering::Relaxed);
+    if normals_upload.is_some() {
+        for &(guest_key, host_va, ng_off) in &normals_only_updates {
+            state.insert_blas_hash(guest_key, host_va, ng_off);
+        }
+    }
+    if !built_items.is_empty() {
+        let upg_geoms: u64 = built_items
+            .iter()
+            .map(|&(idx, _, _, _, _, _, _)| prepared[idx].host_geoms.len() as u64)
+            .sum();
+        let upg_non_opaque: u64 = built_items
+            .iter()
+            .flat_map(|&(idx, _, _, _, _, _, _)| prepared[idx].host_geoms.iter())
+            .filter(|g| (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0)
+            .count() as u64;
+        STATS[STAT_UPG_GEOMS].fetch_add(upg_geoms, Ordering::Relaxed);
+        STATS[STAT_UPG_NON_OPAQUE].fetch_add(upg_non_opaque, Ordering::Relaxed);
+        STATS[STAT_UPGRADED_STATIC].fetch_add(built_items.len() as u64, Ordering::Relaxed);
+    }
+    let wrote_normals = normals_gpu_buf.is_some() && normals_upload.is_some() && !normal_copies.is_empty();
     let out: ID3D12CommandList = list.cast().ok()?;
     sub.lists.push((allocator, list));
-    Some(out)
+    Some((out, wrote_normals))
 }
 
 /// Drains up to `MAX_COMPACTIONS_PER_SUB` queued static BLAS compactions, copies them
@@ -5460,15 +6271,16 @@ fn record_static_compactions(
     }
 
     let mut swapped = 0u64;
-    let cur_epoch = state.tlas_build_epoch;
+    let cur_frame = crate::frame::current().max(1);
     {
         let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
         for item in batch {
-            let Some((old_gen, old_topo_hash, old_update_scratch, ng_off, ng_len, nd_off, nd_len)) =
+            let Some((old_is_static, old_gen, old_topo_hash, old_update_scratch, ng_off, ng_len, nd_off, nd_len)) =
                 map.get(&item.guest_key)
                     .filter(|cur| cur.generation == item.generation)
                     .map(|cur| {
                         (
+                            cur.is_static,
                             cur.generation,
                             cur.topo_hash,
                             cur.update_scratch_bytes,
@@ -5482,7 +6294,7 @@ fn record_static_compactions(
                 state.slabs.free_now(item.dst_slice);
                 continue;
             };
-            // Preserve `generation` and normals table ownership across compaction.
+            // Preserve `is_static`, `generation`, and normals table ownership across compaction.
             if let Some(mut old) = map.insert(
                 item.guest_key,
                 HostAs {
@@ -5491,6 +6303,7 @@ fn record_static_compactions(
                     gpu_va: item.dst_va,
                     mirror_tlas: None,
                     kind: AsKind::Blas,
+                    is_static: old_is_static,
                     flags: item.flags,
                     num_instances: 0,
                     built: true,
@@ -5499,7 +6312,7 @@ fn record_static_compactions(
                     update_scratch_bytes: old_update_scratch,
                     consecutive_refits: 0,
                     compacted_size: 0,
-                    last_seen_tlas_epoch: AtomicU64::new(cur_epoch),
+                    last_seen_frame: AtomicU64::new(cur_frame),
                     geom_va_hash: 0,
                     last_built_source_epoch: 0,
                     normals_geom_off: ng_off,
@@ -5518,6 +6331,196 @@ fn record_static_compactions(
     }
     if swapped > 0 {
         STATS[STAT_COMPACTED].fetch_add(swapped, Ordering::Relaxed);
+    }
+    let out: ID3D12CommandList = list.cast().ok()?;
+    sub.lists.push((allocator, list));
+    Some(out)
+}
+
+fn parse_slab_defrag(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+fn slab_defrag_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_slab_defrag(std::env::var("VICTORY_DXR_SLAB_DEFRAG").ok().as_deref()))
+}
+
+/// Budgeted online slab defragmentation (`R3-E`, opt-in via `VICTORY_DXR_SLAB_DEFRAG=1`):
+/// migrates up to `MAX_SLAB_DEFRAG_PER_FRAME` live compacted static BLASes per frame out of
+/// the single sparsest `< 30%`-occupied slab via `COPY_MODE_CLONE` into another existing slab
+/// so emptied 8 MiB slabs reclaim cleanly via `reclaim_empty_slabs()`.
+fn record_slab_defrag(
+    host: &Host,
+    state: &mut DxrState,
+    sub: &mut DxrSubmission,
+    use_compute: bool,
+) -> Option<ID3D12CommandList> {
+    let cur_frame = crate::frame::current().max(1);
+    if state.slab_defrag_frame != cur_frame {
+        state.slab_defrag_frame = cur_frame;
+        state.slab_defrag_count = 0;
+    }
+    let budget = MAX_SLAB_DEFRAG_PER_FRAME.saturating_sub(state.slab_defrag_count);
+    if budget == 0 {
+        return None;
+    }
+    let sparse = state
+        .slabs
+        .static_compacted
+        .fragmented_slabs(SLAB_DEFRAG_OCCUPANCY_NUM, SLAB_DEFRAG_OCCUPANCY_DEN);
+    // Drain only the single sparsest slab per frame so two sparse slabs never ping-pong.
+    let Some(&src_slab) = sparse.first() else {
+        return None;
+    };
+
+    struct PreparedDefrag {
+        guest_key: u64,
+        generation: u64,
+        src_va: u64,
+        dst_buf: ID3D12Resource,
+        dst_slice: SlabSlice,
+        dst_va: u64,
+        flags: u32,
+    }
+    let mut batch: Vec<PreparedDefrag> = Vec::new();
+    {
+        let map = as_map().read().unwrap_or_else(|e| e.into_inner());
+        for (&guest_key, entry) in map.iter() {
+            if batch.len() >= budget {
+                break;
+            }
+            if entry.kind != AsKind::Blas
+                || !entry.is_static
+                || !entry.built
+                || entry.slice.tier != SlabTier::StaticCompacted
+                || entry.slice.slab_idx != src_slab
+                || entry.slice.size == 0
+            {
+                continue;
+            }
+            let Some((dst_buf, dst_slice, dst_va)) =
+                state.slabs.alloc_defrag(SlabTier::StaticCompacted, entry.slice.size, src_slab)
+            else {
+                continue;
+            };
+            batch.push(PreparedDefrag {
+                guest_key,
+                generation: entry.generation,
+                src_va: entry.gpu_va,
+                dst_buf,
+                dst_slice,
+                dst_va,
+                flags: entry.flags,
+            });
+        }
+    }
+    if batch.is_empty() {
+        return None;
+    }
+
+    let Some((allocator, list)) = state.take_list(host, use_compute) else {
+        for item in batch {
+            state.slabs.free_now(item.dst_slice);
+        }
+        return None;
+    };
+    name(&list, || "victory dxr slab defrag".into());
+    let Ok(list4) = list.cast::<ID3D12GraphicsCommandList4>() else {
+        for item in batch {
+            state.slabs.free_now(item.dst_slice);
+        }
+        state.return_list((allocator, list), use_compute);
+        return None;
+    };
+    let list7 = dxr_list7(host, &list);
+
+    // SAFETY: idle allocator/list; source and destination slices live in distinct slabs
+    // (non-overlapping) and old slices stay resident behind `RetireBarrier`.
+    let recorded: windows::core::Result<()> = unsafe {
+        (|| {
+            allocator.Reset()?;
+            list.Reset(&allocator, None)?;
+            for item in &batch {
+                list4.CopyRaytracingAccelerationStructure(
+                    item.dst_va,
+                    item.src_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                );
+            }
+            emit_as_copy_barrier(&list, list7.as_ref(), use_compute);
+            list.Close()
+        })()
+    };
+    if let Err(e) = recorded {
+        tracing::warn!(error = %e, "dxr: slab defragmentation list failed");
+        for item in batch {
+            state.slabs.free_now(item.dst_slice);
+        }
+        state.return_list((allocator, list), use_compute);
+        return None;
+    }
+
+    let mut moved = 0usize;
+    {
+        let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
+        for item in batch {
+            let Some((old_topo_hash, old_update_scratch, old_geom_va_hash, old_source_epoch, ng_off, ng_len, nd_off, nd_len)) =
+                map.get(&item.guest_key)
+                    .filter(|cur| cur.generation == item.generation && cur.gpu_va == item.src_va)
+                    .map(|cur| {
+                        (
+                            cur.topo_hash,
+                            cur.update_scratch_bytes,
+                            cur.geom_va_hash,
+                            cur.last_built_source_epoch,
+                            cur.normals_geom_off,
+                            cur.normals_geom_len,
+                            cur.normals_data_off,
+                            cur.normals_data_len,
+                        )
+                    })
+            else {
+                state.slabs.free_now(item.dst_slice);
+                continue;
+            };
+            if let Some(mut old) = map.insert(
+                item.guest_key,
+                HostAs {
+                    buffer: item.dst_buf,
+                    slice: item.dst_slice,
+                    gpu_va: item.dst_va,
+                    mirror_tlas: None,
+                    kind: AsKind::Blas,
+                    is_static: true,
+                    flags: item.flags,
+                    num_instances: 0,
+                    built: true,
+                    generation: item.generation,
+                    topo_hash: old_topo_hash,
+                    update_scratch_bytes: old_update_scratch,
+                    consecutive_refits: 0,
+                    compacted_size: 0,
+                    last_seen_frame: AtomicU64::new(cur_frame),
+                    geom_va_hash: old_geom_va_hash,
+                    last_built_source_epoch: old_source_epoch,
+                    normals_geom_off: ng_off,
+                    normals_geom_len: ng_len,
+                    normals_data_off: nd_off,
+                    normals_data_len: nd_len,
+                },
+            ) {
+                old.normals_geom_len = 0;
+                old.normals_data_len = 0;
+                state.retire_as(&old);
+            }
+            state.insert_blas_hash(item.guest_key, item.dst_va, ng_off);
+            moved += 1;
+        }
+    }
+    state.slab_defrag_count = state.slab_defrag_count.saturating_add(moved);
+    if moved > 0 {
+        STATS[STAT_COPIES].fetch_add(moved as u64, Ordering::Relaxed);
     }
     let out: ID3D12CommandList = list.cast().ok()?;
     sub.lists.push((allocator, list));
@@ -6100,7 +7103,8 @@ fn record_ops(
         None
     };
     let compact_start_slot = sub.compact_queries.len();
-    let mut compact_uav_active: Option<(ID3D12Resource, ID3D12Resource)> = None;
+    let mut compact_uav_active: Option<(ID3D12Resource, ID3D12Resource, bool)> = None;
+    let mut compact_postbuild_copies: Vec<(ID3D12Resource, u64, u32)> = Vec::new();
     let mut scratch_batch = ScratchBatcher::default();
     let mut recorded_any = false;
     #[cfg(feature = "diagnostics")]
@@ -6157,6 +7161,7 @@ fn record_ops(
                         normals_gpu_entry.as_ref(),
                         &mut normals_state,
                         &mut compact_uav_active,
+                        &mut compact_postbuild_copies,
                         use_compute,
                     ) {
                         recorded_any = true;
@@ -6315,6 +7320,7 @@ fn record_ops(
                         state.last_cull_readback_scheduled = cur_ep;
                     }
                     sub.blas_epoch_readback_epoch = cur_ep;
+                    sub.blas_epoch_readback_frame = crate::frame::current().max(1);
                     emit_dxr_buffer_barrier(
                         &list,
                         list7.as_ref(),
@@ -6349,39 +7355,82 @@ fn record_ops(
                     D3D12_RESOURCE_STATE_COMMON,
                 );
             }
-            if let Some((uav_buf, rb_buf)) = compact_uav_active.take() {
+            if let Some((uav_buf, rb_buf, direct_uav_written)) = compact_uav_active.take() {
                 let count = sub.compact_queries.len().saturating_sub(compact_start_slot);
-                if count > 0 {
-                    emit_dxr_buffer_barrier(
-                        &list,
-                        list7.as_ref(),
-                        &uav_buf,
-                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                        D3D12_BARRIER_SYNC_COPY,
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        use_compute,
-                    );
-                    let off = (compact_start_slot as u64) * 8;
-                    let len = (count as u64) * 8;
-                    list.CopyBufferRegion(&rb_buf, off, &uav_buf, off, len);
-                    emit_dxr_buffer_legacy_only(
-                        &list,
-                        list7.as_ref(),
-                        &uav_buf,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    );
-                } else {
-                    emit_dxr_buffer_legacy_only(
-                        &list,
-                        list7.as_ref(),
-                        &uav_buf,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    );
+                if direct_uav_written {
+                    if count > 0 {
+                        emit_dxr_buffer_barrier(
+                            &list,
+                            list7.as_ref(),
+                            &uav_buf,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            use_compute,
+                        );
+                        let off = (compact_start_slot as u64) * 8;
+                        let len = (count as u64) * 8;
+                        list.CopyBufferRegion(&rb_buf, off, &uav_buf, off, len);
+                        emit_dxr_buffer_legacy_only(
+                            &list,
+                            list7.as_ref(),
+                            &uav_buf,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        );
+                    } else {
+                        emit_dxr_buffer_legacy_only(
+                            &list,
+                            list7.as_ref(),
+                            &uav_buf,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        );
+                    }
+                }
+                if !compact_postbuild_copies.is_empty() {
+                    let mut unique_srcs: Vec<ID3D12Resource> = Vec::new();
+                    for (src_buf, _, _) in &compact_postbuild_copies {
+                        if !unique_srcs.iter().any(|b| b.as_raw() == src_buf.as_raw()) {
+                            unique_srcs.push(src_buf.clone());
+                        }
+                    }
+                    for src_buf in &unique_srcs {
+                        emit_dxr_buffer_barrier(
+                            &list,
+                            list7.as_ref(),
+                            src_buf,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            use_compute,
+                        );
+                    }
+                    for (src_buf, src_off, slot) in compact_postbuild_copies.drain(..) {
+                        list.CopyBufferRegion(&rb_buf, u64::from(slot) * 8, &src_buf, src_off, 8);
+                    }
+                    for src_buf in &unique_srcs {
+                        emit_dxr_buffer_barrier(
+                            &list,
+                            list7.as_ref(),
+                            src_buf,
+                            D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                            D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            use_compute,
+                        );
+                    }
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -6447,6 +7496,9 @@ struct BlasRefitDecision {
     is_refit: bool,
     /// `true` when this decision is a periodic full rebuild triggered by `refit_period`.
     is_periodic_rebuild: bool,
+    /// `true` when a non-periodic full rebuild exceeded the hard per-frame total
+    /// full-rebuild cap (`MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME`) and should defer to a later frame.
+    budget_deferred: bool,
 }
 
 /// Deterministic staggered initial `consecutive_refits` offset (`(dest_key >> 8) % period`)
@@ -6459,8 +7511,8 @@ fn initial_staggered_refits(dest_key: u64, refit_period: u32) -> u32 {
 }
 
 /// Pure dynamic BLAS refit policy shared by explicit title `PERFORM_UPDATE`
-/// calls and `VICTORY_NATIVE_RT_REFIT=1` automatic promotion, with per-frame
-/// periodic full-rebuild budget gating (`<= 4` full rebuilds/frame, `R2-F`).
+/// calls and `VICTORY_NATIVE_RT_REFIT=1` automatic promotion, enforcing a hard
+/// `<= 4` **total** dynamic full-rebuild cap per frame while permitting all refits.
 #[allow(clippy::too_many_arguments)]
 fn decide_blas_refit_with_budget(
     raw_flags: u32,
@@ -6471,7 +7523,7 @@ fn decide_blas_refit_with_budget(
     existing_src: Option<ExistingBlasRefitInfo>,
     refit_enabled: bool,
     refit_period: u32,
-    allow_periodic_rebuild: bool,
+    allow_full_rebuild: bool,
 ) -> BlasRefitDecision {
     const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     const ALLOW_COMPACTION: u32 =
@@ -6521,7 +7573,7 @@ fn decide_blas_refit_with_budget(
             if effective_refit
                 && refit_period > 0
                 && src.consecutive_refits >= refit_period
-                && allow_periodic_rebuild
+                && allow_full_rebuild
             {
                 return BlasRefitDecision {
                     flags: periodic_full_flags,
@@ -6530,6 +7582,7 @@ fn decide_blas_refit_with_budget(
                     next_consecutive_refits: 0,
                     is_refit: false,
                     is_periodic_rebuild: true,
+                    budget_deferred: false,
                 };
             }
             let update_flags = if effective_refit {
@@ -6549,6 +7602,7 @@ fn decide_blas_refit_with_budget(
                 next_consecutive_refits: src.consecutive_refits.saturating_add(1),
                 is_refit: true,
                 is_periodic_rebuild: false,
+                budget_deferred: false,
             };
         }
         return BlasRefitDecision {
@@ -6558,6 +7612,8 @@ fn decide_blas_refit_with_budget(
             next_consecutive_refits: init_refits,
             is_refit: false,
             is_periodic_rebuild: false,
+            // Never drop brand-new BLASes: the title may build static-ish/prop BLASes once.
+            budget_deferred: existing_dst.is_some() && !allow_full_rebuild,
         };
     }
 
@@ -6566,7 +7622,7 @@ fn decide_blas_refit_with_budget(
         && is_compatible(&dst)
         && dst.update_scratch_bytes > 0
     {
-        if refit_period > 0 && dst.consecutive_refits >= refit_period && allow_periodic_rebuild {
+        if refit_period > 0 && dst.consecutive_refits >= refit_period && allow_full_rebuild {
             return BlasRefitDecision {
                 flags: periodic_full_flags,
                 host_src_va: 0,
@@ -6574,6 +7630,7 @@ fn decide_blas_refit_with_budget(
                 next_consecutive_refits: 0,
                 is_refit: false,
                 is_periodic_rebuild: true,
+                budget_deferred: false,
             };
         }
         return BlasRefitDecision {
@@ -6583,6 +7640,7 @@ fn decide_blas_refit_with_budget(
             next_consecutive_refits: dst.consecutive_refits.saturating_add(1),
             is_refit: true,
             is_periodic_rebuild: false,
+            budget_deferred: false,
         };
     }
 
@@ -6593,7 +7651,33 @@ fn decide_blas_refit_with_budget(
         next_consecutive_refits: init_refits,
         is_refit: false,
         is_periodic_rebuild: false,
+        // Never drop brand-new BLASes (`existing_dst.is_none()`): defer only existing BLAS rebuilds.
+        budget_deferred: existing_dst.is_some() && !allow_full_rebuild,
     }
+}
+
+/// Returns `true` only when skipping `BUILD_NORMALS_HLSL` on a dynamic BLAS refit is
+/// provably safe: unchanged topology/normals allocation, no GPU-written or transform
+/// buffers, unchanged VB/IB VAs, AND identical non-zero CPU write-epoch hash (so
+/// `in_place()` / CPU-animated heads, eyes, and vehicles always recompute normals).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn can_skip_dynamic_normals(
+    is_refit: bool,
+    normals_newly_allocated: bool,
+    any_gpu_written: bool,
+    any_transform: bool,
+    same_geom_va_hash: bool,
+    prev_source_epoch: u64,
+    cur_source_epoch: u64,
+) -> bool {
+    let same_source_epoch = cur_source_epoch != 0 && prev_source_epoch == cur_source_epoch;
+    is_refit
+        && !normals_newly_allocated
+        && !any_gpu_written
+        && !any_transform
+        && same_geom_va_hash
+        && same_source_epoch
 }
 
 #[cfg(test)]
@@ -6639,7 +7723,8 @@ unsafe fn record_build_blas_batch(
     blas_ops: &[DxrOp],
     normals_gpu: Option<&(ID3D12Resource, u64)>,
     normals_state: &mut D3D12_RESOURCE_STATES,
-    compact_uav_active: &mut Option<(ID3D12Resource, ID3D12Resource)>,
+    compact_uav_active: &mut Option<(ID3D12Resource, ID3D12Resource, bool)>,
+    compact_postbuild_copies: &mut Vec<(ID3D12Resource, u64, u32)>,
     use_compute: bool,
 ) -> bool {
     const PERFORM_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
@@ -6689,9 +7774,9 @@ unsafe fn record_build_blas_batch(
         dst_slice_size: u64,
         is_refit: bool,
         host_postbuild: Vec<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>,
+        title_compacted_src: Option<(ID3D12Resource, u64)>,
         ng_off: u32,
         nd_off: u32,
-        normals_newly_allocated: bool,
         need_normals_dispatch: bool,
     }
 
@@ -6995,8 +8080,9 @@ unsafe fn record_build_blas_batch(
             continue;
         }
 
-        // Reset per-frame periodic full dynamic BLAS rebuild cap on frame rollover (`R2-F`).
+        // Reset per-frame hard total dynamic full BLAS rebuild cap on frame rollover.
         let cur_frame = crate::frame::current();
+        let cur_liveness_frame = cur_frame.max(1);
         if state.dyn_full_rebuilds_frame != cur_frame {
             state.dyn_full_rebuilds_frame = cur_frame;
             state.dyn_full_rebuilds_count = 0;
@@ -7004,11 +8090,17 @@ unsafe fn record_build_blas_batch(
         let skip_noop_on = skip_noop_dynamic_refit();
 
         // Phase 2: Acquire `AS_MAP` write lock ONCE for the entire sub-batch (instead of 3×/BLAS!).
+        // Rotate by `dyn_rebuild_cursor` when prior frames deferred existing rebuilds so tail
+        // dynamic BLASes never starve behind head entries.
+        if resolved.len() > 1 && state.dyn_rebuild_cursor > 0 {
+            let rot = state.dyn_rebuild_cursor % resolved.len();
+            resolved.rotate_left(rot);
+        }
         let mut planned: Vec<PlannedBlas> = Vec::with_capacity(resolved.len());
         let mut max_scratch = AS_ALIGN;
         let mut sum_scratch = 0u64;
         let mut any_normals_work = false;
-        let cur_epoch = state.tlas_build_epoch;
+        let mut any_budget_deferred = false;
         {
             let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
             for item in resolved {
@@ -7019,7 +8111,7 @@ unsafe fn record_build_blas_batch(
                 } else {
                     None
                 };
-                let allow_periodic =
+                let allow_full =
                     state.dyn_full_rebuilds_count < MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME;
                 let decision = decide_blas_refit_with_budget(
                     item.raw_flags,
@@ -7030,11 +8122,22 @@ unsafe fn record_build_blas_batch(
                     existing_src,
                     refit_on,
                     period,
-                    allow_periodic,
+                    allow_full,
                 );
-                if decision.is_periodic_rebuild {
+                if decision.budget_deferred && item.postbuild.is_empty() {
+                    any_budget_deferred = true;
+                    STATS[STAT_SKIPPED].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                // Brand-new builds (`existing_dst.is_none()`) are exempt from budget deferral
+                // and must not consume the existing-BLAS rebuild cap and starve animated peds.
+                if !decision.is_refit && existing_dst.is_some() {
                     state.dyn_full_rebuilds_count = state.dyn_full_rebuilds_count.saturating_add(1);
                 }
+
+                let prev_source_epoch = map
+                    .get(&item.key)
+                    .map_or(0, |e| e.last_built_source_epoch);
 
                 // Skip redundant in-place refit on CPU-only dynamic BLASes when every source
                 // buffer's shadow ID, VA/stride, and write epoch is unchanged since last build (`R2-F`).
@@ -7048,7 +8151,9 @@ unsafe fn record_build_blas_batch(
                     && existing.geom_va_hash == item.geom_va_hash
                     && existing.geom_va_hash != 0
                 {
-                    existing.last_seen_tlas_epoch.store(cur_epoch, Ordering::Relaxed);
+                    existing
+                        .last_seen_frame
+                        .store(cur_liveness_frame, Ordering::Relaxed);
                     STATS[STAT_SKIPPED].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -7099,6 +8204,7 @@ unsafe fn record_build_blas_batch(
                             && existing.slice.tier == SlabTier::TransientDynamicTlas
                             && existing.slice.size >= result_bytes
                         {
+                            existing.is_static = false;
                             existing.flags = flags;
                             existing.num_instances = 0;
                             existing.built = true;
@@ -7107,7 +8213,9 @@ unsafe fn record_build_blas_batch(
                             existing.update_scratch_bytes = update_scratch_bytes;
                             existing.consecutive_refits = decision.next_consecutive_refits;
                             existing.compacted_size = 0;
-                            existing.last_seen_tlas_epoch.store(cur_epoch, Ordering::Relaxed);
+                            existing
+                                .last_seen_frame
+                                .store(cur_liveness_frame, Ordering::Relaxed);
                             existing.last_built_source_epoch = item.source_epoch_hash;
                             Some((existing.gpu_va, generation, existing.slice.size))
                         } else if let Some((buffer, slice, gpu_va)) =
@@ -7120,6 +8228,7 @@ unsafe fn record_build_blas_batch(
                                 gpu_va,
                                 mirror_tlas: None,
                                 kind: AsKind::Blas,
+                                is_static: false,
                                 flags,
                                 num_instances: 0,
                                 built: true,
@@ -7128,7 +8237,7 @@ unsafe fn record_build_blas_batch(
                                 update_scratch_bytes,
                                 consecutive_refits: decision.next_consecutive_refits,
                                 compacted_size: 0,
-                                last_seen_tlas_epoch: AtomicU64::new(cur_epoch),
+                                last_seen_frame: AtomicU64::new(cur_liveness_frame),
                                 geom_va_hash: 0,
                                 last_built_source_epoch: item.source_epoch_hash,
                                 normals_geom_off: 0,
@@ -7162,29 +8271,30 @@ unsafe fn record_build_blas_batch(
                         if decision.in_place_update.is_some() {
                             entry.flags = flags;
                             entry.consecutive_refits = decision.next_consecutive_refits;
-                            entry.last_seen_tlas_epoch.store(cur_epoch, Ordering::Relaxed);
+                            entry
+                                .last_seen_frame
+                                .store(cur_liveness_frame, Ordering::Relaxed);
                             entry.last_built_source_epoch = item.source_epoch_hash;
                         }
                         let prev_va_hash = entry.geom_va_hash;
                         entry.geom_va_hash = item.geom_va_hash;
                         let same_va = prev_va_hash != 0 && prev_va_hash == item.geom_va_hash;
                         if n_pass.is_some() {
+                            let normals_shared = state.geom_pool.is_shared(entry.normals_geom_off)
+                                || state.data_pool.is_shared(entry.normals_data_off);
                             if entry.normals_geom_off != 0
                                 && entry.normals_geom_len == need_geoms
                                 && entry.normals_data_len == item.total_tris
+                                && !normals_shared
                             {
                                 (entry.normals_geom_off, entry.normals_data_off, false, same_va)
                             } else {
-                                let rel_sub = state.sub_seq.saturating_add(2);
-                                let rel_ep = state.tlas_build_epoch.saturating_add(2);
-                                let rel_dxr = retire_dxr_fence_target();
+                                let barrier = state.retire_barrier();
                                 if entry.normals_geom_len > 0 {
                                     state.geom_pool.retire(
                                         entry.normals_geom_off,
                                         entry.normals_geom_len,
-                                        rel_ep,
-                                        rel_sub,
-                                        rel_dxr,
+                                        barrier,
                                     );
                                     entry.normals_geom_off = 0;
                                     entry.normals_geom_len = 0;
@@ -7193,19 +8303,15 @@ unsafe fn record_build_blas_batch(
                                     state.data_pool.retire(
                                         entry.normals_data_off,
                                         entry.normals_data_len,
-                                        rel_ep,
-                                        rel_sub,
-                                        rel_dxr,
+                                        barrier,
                                     );
                                     entry.normals_data_off = 0;
                                     entry.normals_data_len = 0;
                                 }
                                 if need_geoms > 0
                                     && item.total_tris > 0
-                                    && let (Some(go), Some(doff)) = (
-                                        state.geom_pool.alloc(need_geoms),
-                                        state.data_pool.alloc(item.total_tris),
-                                    )
+                                    && let Some((go, doff)) =
+                                        state.alloc_normals_slices(need_geoms, item.total_tris)
                                 {
                                     entry.normals_geom_off = go;
                                     entry.normals_geom_len = need_geoms;
@@ -7224,19 +8330,23 @@ unsafe fn record_build_blas_batch(
                     };
 
                 // Skip redundant `BUILD_NORMALS` only when refitting an unskinned, transform-free
-                // dynamic BLAS whose normals table and VB/IB VAs are completely unchanged.
-                let can_skip_normals = decision.is_refit
-                    && !normals_newly_allocated
-                    && !item.any_gpu_written
-                    && !item.any_transform
-                    && same_geom_va_hash;
+                // dynamic BLAS whose normals table, VB/IB VAs, AND non-zero CPU write epoch are unchanged.
+                let can_skip_normals = can_skip_dynamic_normals(
+                    decision.is_refit,
+                    normals_newly_allocated,
+                    item.any_gpu_written,
+                    item.any_transform,
+                    same_geom_va_hash,
+                    prev_source_epoch,
+                    item.source_epoch_hash,
+                );
                 let need_normals_dispatch = ng_off != 0 && nd_off != 0 && !can_skip_normals;
                 if need_normals_dispatch {
                     any_normals_work = true;
                 }
                 state.insert_blas_hash(item.key, host_dst_va, ng_off);
 
-                let host_postbuild = translate_postbuild(sub, item.postbuild);
+                let translated_pb = translate_postbuild(sub, item.postbuild);
                 let aligned_scratch = scratch_need.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
                 max_scratch = max_scratch.max(aligned_scratch);
                 sum_scratch = sum_scratch.saturating_add(aligned_scratch);
@@ -7251,15 +8361,19 @@ unsafe fn record_build_blas_batch(
                     dst_gen,
                     dst_slice_size,
                     is_refit: decision.is_refit,
-                    host_postbuild,
+                    host_postbuild: translated_pb.descs,
+                    title_compacted_src: translated_pb.compacted_src,
                     ng_off,
                     nd_off,
-                    normals_newly_allocated,
                     need_normals_dispatch,
                 });
             }
         }
 
+        if any_budget_deferred {
+            state.dyn_rebuild_cursor =
+                state.dyn_rebuild_cursor.wrapping_add(MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME as usize);
+        }
         if planned.is_empty() {
             continue;
         }
@@ -7280,31 +8394,62 @@ unsafe fn record_build_blas_batch(
                 && sub.compact_queries.len() < COMPACT_INFO_SLOTS
                 && let Some((uav_buf, uav_gpu, rb_buf)) = sub.ensure_compact_info(host)
             {
-                if compact_uav_active.is_none() {
-                    // SAFETY: open list; transition compact UAV once per list (legacy fallback only).
-                    unsafe {
-                        emit_dxr_buffer_legacy_only(
-                            list,
-                            list7,
-                            &uav_buf,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        );
-                    }
-                    *compact_uav_active = Some((uav_buf, rb_buf));
-                }
                 let slot = sub.compact_queries.len() as u32;
-                sub.compact_queries.push(CompactQueryRecord {
-                    guest_key: item.key,
-                    generation: item.dst_gen,
-                    uncompacted_size: item.dst_slice_size,
-                    slot,
-                    auto_compact: false,
-                });
-                item.host_postbuild.push(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: uav_gpu + u64::from(slot) * 8,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                });
+                let appended_direct = append_or_reuse_compacted_postbuild(
+                    &mut item.host_postbuild,
+                    uav_gpu + u64::from(slot) * 8,
+                );
+                if appended_direct {
+                    match compact_uav_active {
+                        Some((_, _, direct_written)) => {
+                            if !*direct_written {
+                                // SAFETY: open list; transition compact UAV once per list (legacy fallback only).
+                                unsafe {
+                                    emit_dxr_buffer_legacy_only(
+                                        list,
+                                        list7,
+                                        &uav_buf,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    );
+                                }
+                                *direct_written = true;
+                            }
+                        }
+                        None => {
+                            // SAFETY: open list; transition compact UAV once per list (legacy fallback only).
+                            unsafe {
+                                emit_dxr_buffer_legacy_only(
+                                    list,
+                                    list7,
+                                    &uav_buf,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                );
+                            }
+                            *compact_uav_active = Some((uav_buf, rb_buf, true));
+                        }
+                    }
+                    sub.compact_queries.push(CompactQueryRecord {
+                        guest_key: item.key,
+                        generation: item.dst_gen,
+                        uncompacted_size: item.dst_slice_size,
+                        slot,
+                        auto_compact: false,
+                    });
+                } else if let Some((src_buf, src_off)) = item.title_compacted_src.take() {
+                    if compact_uav_active.is_none() {
+                        *compact_uav_active = Some((uav_buf, rb_buf, false));
+                    }
+                    compact_postbuild_copies.push((src_buf, src_off, slot));
+                    sub.compact_queries.push(CompactQueryRecord {
+                        guest_key: item.key,
+                        generation: item.dst_gen,
+                        uncompacted_size: item.dst_slice_size,
+                        slot,
+                        auto_compact: false,
+                    });
+                }
             }
 
             let (need_barrier, scratch_off) = scratch_batch.alloc(
@@ -7349,6 +8494,7 @@ unsafe fn record_build_blas_batch(
         if any_normals_work
             && let (Some((n_buf, n_gpu)), Some(n_pass)) = (normals_gpu, n_pass)
         {
+            let dummy_srv = state.ensure_dummy_srv(host);
             // SAFETY: open list; all shadow VB/IB/XF buffers are kept alive in `sub.kept_shadows`.
             unsafe {
                 emit_blas_to_compute_barrier(list, list7, use_compute);
@@ -7399,6 +8545,7 @@ unsafe fn record_build_blas_batch(
                             })?
                         })
                         .unwrap_or(0);
+                    let zero_srv = if fallback_srv != 0 { fallback_srv } else { dummy_srv };
                     let mut tri_cursor = 0u32;
                     for (g_idx, (g, &tc)) in item.host_geoms.iter().zip(&item.geom_tris).enumerate() {
                         let geom_entry_word = item.ng_off + g_idx as u32;
@@ -7452,21 +8599,21 @@ unsafe fn record_build_blas_batch(
                                 last_xf = xf_base;
                             }
                             list.Dispatch(tc.div_ceil(64), 1, 1);
-                        } else if item.normals_newly_allocated && fallback_srv != 0 {
-                            // Write 0 into Region 1 slot once for newly allocated empty/AABB geometry.
+                        } else if zero_srv != 0 {
+                            // Always zero Region 1 slot for empty/AABB geometry (even when `fallback_srv == 0`).
                             let constants = [0u32, 0, 0, 0, 0, 0, 0, geom_entry_word, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
-                            if fallback_srv != last_vb {
-                                list.SetComputeRootShaderResourceView(1, fallback_srv);
-                                last_vb = fallback_srv;
+                            if zero_srv != last_vb {
+                                list.SetComputeRootShaderResourceView(1, zero_srv);
+                                last_vb = zero_srv;
                             }
-                            if fallback_srv != last_ib {
-                                list.SetComputeRootShaderResourceView(2, fallback_srv);
-                                last_ib = fallback_srv;
+                            if zero_srv != last_ib {
+                                list.SetComputeRootShaderResourceView(2, zero_srv);
+                                last_ib = zero_srv;
                             }
-                            if fallback_srv != last_xf {
-                                list.SetComputeRootShaderResourceView(3, fallback_srv);
-                                last_xf = fallback_srv;
+                            if zero_srv != last_xf {
+                                list.SetComputeRootShaderResourceView(3, zero_srv);
+                                last_xf = zero_srv;
                             }
                             list.Dispatch(1, 1, 1);
                         }
@@ -7536,6 +8683,7 @@ unsafe fn record_copy_as(
         slice_size: u64,
         compacted_size: u64,
         kind: AsKind,
+        is_static: bool,
         flags: u32,
         num_instances: u32,
         built: bool,
@@ -7554,6 +8702,7 @@ unsafe fn record_copy_as(
             slice_size: e.slice.size,
             compacted_size: e.compacted_size,
             kind: e.kind,
+            is_static: e.is_static,
             flags: e.flags,
             num_instances: e.num_instances,
             built: e.built,
@@ -7611,7 +8760,7 @@ unsafe fn record_copy_as(
     } else {
         // Compacted copies cannot be compacted again or refitted with PERFORM_UPDATE.
         // Size destination to the read-back `compacted_size` when known and place it in
-        // the `StaticCompacted` 32 MiB slab tier (`ARCH-10`).
+        // the `StaticCompacted` 8 MiB slab tier (`R3-E`).
         let sz = if src.compacted_size > 0 && src.compacted_size < src.slice_size {
             src.compacted_size.max(AS_ALIGN).next_multiple_of(AS_ALIGN)
         } else {
@@ -7626,12 +8775,28 @@ unsafe fn record_copy_as(
             SlabTier::StaticCompacted,
         )
     };
+    let transferred_self_normals = !is_clone
+        && dst_key == src_key
+        && (src.normals_geom_len > 0 || src.normals_data_len > 0);
+    if transferred_self_normals {
+        // Prevent `allocate_fresh_as` from retiring the normals slices we are transferring
+        // to the newly compacted self-destination entry.
+        let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = map.get_mut(&src_key)
+            && cur.normals_geom_off == src.normals_geom_off
+            && cur.normals_data_off == src.normals_data_off
+        {
+            cur.normals_geom_len = 0;
+            cur.normals_data_len = 0;
+        }
+    }
     let Some(dst) = (if dst_key == src_key {
         allocate_fresh_as(
             host,
             state,
             dst_key,
             src.kind,
+            src.is_static,
             dst_tier,
             dst_size,
             dst_flags,
@@ -7646,6 +8811,7 @@ unsafe fn record_copy_as(
             state,
             dst_key,
             src.kind,
+            src.is_static,
             dst_tier,
             dst_size,
             dst_flags,
@@ -7655,6 +8821,16 @@ unsafe fn record_copy_as(
             dst_refits,
         )
     }) else {
+        if transferred_self_normals {
+            let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = map.get_mut(&src_key)
+                && cur.normals_geom_off == src.normals_geom_off
+                && cur.normals_data_off == src.normals_data_off
+            {
+                cur.normals_geom_len = src.normals_geom_len;
+                cur.normals_data_len = src.normals_data_len;
+            }
+        }
         STATS[STAT_SKIPPED].fetch_add(1, Ordering::Relaxed);
         return false;
     };
@@ -7663,23 +8839,28 @@ unsafe fn record_copy_as(
         list4.CopyRaytracingAccelerationStructure(dst.gpu_va, src.gpu_va, host_mode);
         emit_as_copy_barrier(list, list7, use_compute);
     }
+    let mut dst_normals_geom_off = 0u32;
     if !is_clone {
         // Transfer normals table ownership to the compacted destination and retire transient
-        // uncompacted `src_key` strictly behind `tlas_build_epoch + 2 && sub_seq + 2` (`ARCH-10`).
+        // uncompacted `src_key` strictly behind `RetireBarrier`.
         let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
         if let Some(dst_entry) = map.get_mut(&dst_key)
             && dst_entry.normals_geom_len == 0
-            && src.normals_geom_len > 0
+            && dst_entry.normals_data_len == 0
+            && (src.normals_geom_len > 0 || src.normals_data_len > 0)
         {
             dst_entry.normals_geom_off = src.normals_geom_off;
             dst_entry.normals_geom_len = src.normals_geom_len;
             dst_entry.normals_data_off = src.normals_data_off;
             dst_entry.normals_data_len = src.normals_data_len;
+            dst_normals_geom_off = src.normals_geom_off;
         }
         if dst_key != src_key
             && let Some(mut old_src) = map.remove(&src_key)
         {
-            if old_src.normals_geom_off == src.normals_geom_off {
+            if old_src.normals_geom_off == src.normals_geom_off
+                && old_src.normals_data_off == src.normals_data_off
+            {
                 old_src.normals_geom_len = 0;
                 old_src.normals_data_len = 0;
             }
@@ -7688,9 +8869,32 @@ unsafe fn record_copy_as(
             }
             state.retire_as(&old_src);
         }
+    } else if dst_key != src_key && (src.normals_geom_len > 0 || src.normals_data_len > 0) {
+        // Ref-count shared normal slices on `CopyAs(CLONE)` so retiring `src` never frees
+        // `dst`'s normals (or vice versa), while dynamic refits copy-on-write via `is_shared`.
+        let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
+        let src_still_owns = map.get(&src_key).is_some_and(|s| {
+            s.normals_geom_off == src.normals_geom_off
+                && s.normals_geom_len == src.normals_geom_len
+                && s.normals_data_off == src.normals_data_off
+                && s.normals_data_len == src.normals_data_len
+        });
+        if src_still_owns
+            && let Some(dst_entry) = map.get_mut(&dst_key)
+            && dst_entry.normals_geom_len == 0
+            && dst_entry.normals_data_len == 0
+        {
+            dst_entry.normals_geom_off = src.normals_geom_off;
+            dst_entry.normals_geom_len = src.normals_geom_len;
+            dst_entry.normals_data_off = src.normals_data_off;
+            dst_entry.normals_data_len = src.normals_data_len;
+            state.geom_pool.add_ref(src.normals_geom_off, src.normals_geom_len);
+            state.data_pool.add_ref(src.normals_data_off, src.normals_data_len);
+            dst_normals_geom_off = src.normals_geom_off;
+        }
     }
     if src.kind == AsKind::Blas {
-        state.insert_blas_hash(dst_key, dst.gpu_va, src.normals_geom_off);
+        state.insert_blas_hash(dst_key, dst.gpu_va, dst_normals_geom_off);
     }
     STATS[STAT_COPIES].fetch_add(1, Ordering::Relaxed);
     true
@@ -7711,7 +8915,7 @@ unsafe fn record_extract_static_blas(
     size_bytes: u64,
     extract_in_srv: &mut bool,
     staging_in_copy_src: &mut Option<ID3D12Resource>,
-    compact_uav_active: &mut Option<(ID3D12Resource, ID3D12Resource)>,
+    compact_uav_active: &mut Option<(ID3D12Resource, ID3D12Resource, bool)>,
     use_compute: bool,
 ) -> bool {
     let key = dest_va & !0xFF;
@@ -7805,6 +9009,7 @@ unsafe fn record_extract_static_blas(
         state,
         key,
         AsKind::Blas,
+        true,
         SlabTier::TransientDynamicTlas,
         pre.ResultDataMaxSizeInBytes,
         build_flags.0 as u32,
@@ -7962,15 +9167,29 @@ unsafe fn record_extract_static_blas(
             && sub.compact_queries.len() < COMPACT_INFO_SLOTS
             && let Some((uav_buf, uav_gpu, rb_buf)) = sub.ensure_compact_info(host)
         {
-            if compact_uav_active.is_none() {
-                emit_dxr_buffer_legacy_only(
-                    list,
-                    list7,
-                    &uav_buf,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                );
-                *compact_uav_active = Some((uav_buf, rb_buf));
+            match compact_uav_active {
+                Some((_, _, direct_written)) => {
+                    if !*direct_written {
+                        emit_dxr_buffer_legacy_only(
+                            list,
+                            list7,
+                            &uav_buf,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        );
+                        *direct_written = true;
+                    }
+                }
+                None => {
+                    emit_dxr_buffer_legacy_only(
+                        list,
+                        list7,
+                        &uav_buf,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    );
+                    *compact_uav_active = Some((uav_buf, rb_buf, true));
+                }
             }
             let slot = sub.compact_queries.len() as u32;
             sub.compact_queries.push(CompactQueryRecord {
@@ -8087,6 +9306,7 @@ unsafe fn record_build_tlas_batch(
         let mut max_scratch = AS_ALIGN;
         let mut sum_scratch = 0u64;
         let dispatch_epoch = state.tlas_build_epoch.saturating_add(1);
+        let cur_frame = crate::frame::current().max(1);
 
         for op in slice {
             let DxrOp::BuildTlas {
@@ -8113,7 +9333,12 @@ unsafe fn record_build_tlas_batch(
             let mut effective_instances = *num_instances;
             let mut patch = None;
             let flags = (*raw_flags & !(ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD)) | PREFER_FAST_TRACE;
-            let build_mirror = state.tlas_needs_mirror(key);
+            let has_live_mirror = as_map()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .is_some_and(|e| e.kind == AsKind::Tlas && e.mirror_tlas.is_some());
+            let build_mirror = state.tlas_needs_mirror(key) || has_live_mirror;
             let cull_slot = state
                 .tlas_cull_slot(key)
                 .map_or(u32::MAX, |s| s as u32);
@@ -8146,7 +9371,7 @@ unsafe fn record_build_tlas_batch(
                                 inst_bytes as usize,
                             );
                             if guest_shadow.written() || tripwired {
-                                state.last_unreadable_tlas_epoch = scan_epoch;
+                                state.last_unreadable_tlas_frame = cur_frame;
                             } else if inst_bytes <= (4 << 20) {
                                 let len = inst_bytes as usize;
                                 state.inst_scan_buf.resize(len, 0);
@@ -8162,7 +9387,9 @@ unsafe fn record_build_tlas_batch(
                                                 saw_cull_disable = true;
                                             }
                                             if let Some(entry) = map.get(&(va & !0xFF)) {
-                                                entry.last_seen_tlas_epoch.store(scan_epoch, Ordering::Relaxed);
+                                                entry
+                                                    .last_seen_frame
+                                                    .store(cur_frame, Ordering::Relaxed);
                                             }
                                         }
                                     }
@@ -8170,7 +9397,7 @@ unsafe fn record_build_tlas_batch(
                                 if saw_cull_disable {
                                     state.note_tlas_cull_disable(key, scan_epoch);
                                 }
-                                state.last_readable_tlas_scan_epoch = scan_epoch;
+                                state.last_readable_tlas_scan_frame = cur_frame;
                             }
                         }
                         sub.kept_shadows.push(guest_shadow);
@@ -8204,6 +9431,7 @@ unsafe fn record_build_tlas_batch(
                 state,
                 key,
                 AsKind::Tlas,
+                false,
                 SlabTier::TransientDynamicTlas,
                 result_bytes,
                 flags,
@@ -8229,7 +9457,7 @@ unsafe fn record_build_tlas_batch(
             let tlas_count = if mirror_dest_gpu_va.is_some() { 2u64 } else { 1u64 };
             max_scratch = max_scratch.max(scratch_need);
             sum_scratch = sum_scratch.saturating_add(scratch_need.saturating_mul(tlas_count));
-            let host_postbuild = translate_postbuild(sub, postbuild);
+            let host_postbuild = translate_postbuild(sub, postbuild).descs;
             prepared.push(PreparedTlas {
                 dest_gpu_va: host_dst.gpu_va,
                 mirror_dest_gpu_va,
@@ -8329,7 +9557,7 @@ unsafe fn record_build_tlas_batch(
                 Some((_, g)) => (*g, BLAS_EPOCH_SLOTS as u32),
                 None => (*inst_gpu, 0u32),
             };
-            let cur_epoch_u32 = dispatch_epoch.min(u64::from(u32::MAX)) as u32;
+            let cur_epoch_u32 = cur_frame.min(u64::from(u32::MAX)) as u32;
             // SAFETY: open list; all root views and buffers live through submission.
             unsafe {
                 if let Some((n_buf, _)) = normals_gpu
@@ -8494,19 +9722,54 @@ unsafe fn record_build_tlas_batch(
     any_recorded
 }
 
-fn translate_postbuild(
-    sub: &mut DxrSubmission,
-    postbuild: &[PostbuildSpec],
-) -> Vec<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC> {
-    if !suppress_builder() || postbuild.is_empty() {
-        return Vec::new();
+struct TranslatedPostbuild {
+    descs: Vec<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>,
+    /// When the title already requested `COMPACTED_SIZE`, its host shadow buffer + byte offset
+    /// so Victory can copy the 8-byte result instead of pushing a duplicate `COMPACTED_SIZE` desc.
+    compacted_src: Option<(ID3D12Resource, u64)>,
+}
+
+/// Appends Victory's internal `COMPACTED_SIZE` postbuild descriptor only if `descs` does not
+/// already contain a `COMPACTED_SIZE` (`InfoType = 0`) entry (D3D12 validation `ERROR id=1158`).
+/// Returns `true` if the internal descriptor was appended, or `false` if the title already
+/// requested `COMPACTED_SIZE` and the caller should copy the result instead.
+fn append_or_reuse_compacted_postbuild(
+    descs: &mut Vec<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC>,
+    internal_dest_gpu: u64,
+) -> bool {
+    if descs
+        .iter()
+        .any(|d| d.InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE)
+    {
+        return false;
     }
-    let mut out = Vec::with_capacity(postbuild.len());
+    descs.push(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+        DestBuffer: internal_dest_gpu,
+        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+    });
+    true
+}
+
+fn translate_postbuild(sub: &mut DxrSubmission, postbuild: &[PostbuildSpec]) -> TranslatedPostbuild {
+    if !suppress_builder() || postbuild.is_empty() {
+        return TranslatedPostbuild {
+            descs: Vec::new(),
+            compacted_src: None,
+        };
+    }
+    let mut descs = Vec::with_capacity(postbuild.len());
+    let mut compacted_src: Option<(ID3D12Resource, u64)> = None;
     for pb in postbuild {
         let Some(bytes) = postbuild_byte_size(pb.info_type) else {
             continue;
         };
         if pb.dest_buffer == 0 {
+            continue;
+        }
+        let info_type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE(pb.info_type as i32);
+        if descs.iter().any(|d: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC| {
+            d.InfoType == info_type
+        }) {
             continue;
         }
         if let Some(s) = crate::shadow::find(pb.dest_buffer, bytes)
@@ -8516,14 +9779,20 @@ fn translate_postbuild(
             if gpu % 8 != 0 {
                 continue;
             }
+            if info_type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE {
+                compacted_src = Some((s.buffer.clone(), s.offset(pb.dest_buffer)));
+            }
             sub.kept_shadows.push(s);
-            out.push(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            descs.push(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: gpu,
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TYPE(pb.info_type as i32),
+                InfoType: info_type,
             });
         }
     }
-    out
+    TranslatedPostbuild {
+        descs,
+        compacted_src,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8532,6 +9801,7 @@ fn allocate_fresh_as(
     state: &mut DxrState,
     guest_key: u64,
     kind: AsKind,
+    is_static: bool,
     tier: SlabTier,
     min_bytes: u64,
     flags: u32,
@@ -8541,7 +9811,7 @@ fn allocate_fresh_as(
     consecutive_refits: u32,
 ) -> Option<AllocatedAs> {
     let generation = state.bump_gen();
-    let cur_epoch = state.tlas_build_epoch;
+    let cur_frame = crate::frame::current().max(1);
     let alloc_bytes = if kind == AsKind::Tlas {
         min_bytes.max(DEFAULT_TLAS_RESERVE)
     } else {
@@ -8574,6 +9844,7 @@ fn allocate_fresh_as(
         gpu_va,
         mirror_tlas,
         kind,
+        is_static,
         flags,
         num_instances,
         built: true,
@@ -8582,7 +9853,7 @@ fn allocate_fresh_as(
         update_scratch_bytes,
         consecutive_refits,
         compacted_size: 0,
-        last_seen_tlas_epoch: AtomicU64::new(cur_epoch),
+        last_seen_frame: AtomicU64::new(cur_frame),
         geom_va_hash: 0,
         last_built_source_epoch: 0,
         normals_geom_off: 0,
@@ -8596,7 +9867,7 @@ fn allocate_fresh_as(
     }
     drop(map);
     if kind == AsKind::Tlas {
-        crate::descriptor::host::bump_buffer_view_cache_epoch();
+        state.note_tlas_va_changed(guest_key);
     }
     Some(allocated)
 }
@@ -8607,6 +9878,7 @@ fn allocate_or_reuse_as(
     state: &mut DxrState,
     guest_key: u64,
     kind: AsKind,
+    is_static: bool,
     tier: SlabTier,
     min_bytes: u64,
     flags: u32,
@@ -8616,7 +9888,7 @@ fn allocate_or_reuse_as(
     consecutive_refits: u32,
 ) -> Option<AllocatedAs> {
     let generation = state.bump_gen();
-    let cur_epoch = state.tlas_build_epoch;
+    let cur_frame = crate::frame::current().max(1);
     let want_mirror = kind == AsKind::Tlas && state.tlas_needs_mirror(guest_key);
     let mut map = as_map().write().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get_mut(&guest_key)
@@ -8625,7 +9897,11 @@ fn allocate_or_reuse_as(
         && existing.slice.size >= min_bytes
     {
         let mut mirror_replaced = false;
-        if want_mirror
+        // Keep any existing `mirror_tlas` alive across transient 0-`cull_disable` camera cuts
+        // (never retire an active mirror TLAS while `HostHeap` twin slots reference it).
+        let keep_or_want_mirror =
+            kind == AsKind::Tlas && (want_mirror || existing.mirror_tlas.is_some());
+        if keep_or_want_mirror
             && existing
                 .mirror_tlas
                 .as_ref()
@@ -8640,28 +9916,13 @@ fn allocate_or_reuse_as(
                     slice: mslice,
                     gpu_va: mgpu,
                 }) {
-                    state.slabs.retire(
-                        old_m.slice,
-                        state.tlas_build_epoch.saturating_add(2),
-                        state.sub_seq.saturating_add(2),
-                        retire_dxr_fence_target(),
-                    );
+                    let barrier = state.retire_barrier();
+                    state.slabs.retire(old_m.slice, barrier);
                 }
                 mirror_replaced = true;
             }
-        } else if !want_mirror
-            && let Some(old_m) = existing.mirror_tlas.take()
-        {
-            // TLAS confirmed zero `cull_disable` instances: retire Mirror TLAS slice behind
-            // GPU fences and bump view cache epoch so `HostHeap` twin slots rebind to Primary TLAS.
-            state.slabs.retire(
-                old_m.slice,
-                state.tlas_build_epoch.saturating_add(2),
-                state.sub_seq.saturating_add(2),
-                retire_dxr_fence_target(),
-            );
-            mirror_replaced = true;
         }
+        existing.is_static = is_static;
         existing.flags = flags;
         existing.num_instances = num_instances;
         existing.built = true;
@@ -8670,7 +9931,26 @@ fn allocate_or_reuse_as(
         existing.update_scratch_bytes = update_scratch_bytes;
         existing.consecutive_refits = consecutive_refits;
         existing.compacted_size = 0;
-        existing.last_seen_tlas_epoch.store(cur_epoch, Ordering::Relaxed);
+        existing
+            .last_seen_frame
+            .store(cur_frame, Ordering::Relaxed);
+        if kind == AsKind::Blas && (existing.normals_geom_len > 0 || existing.normals_data_len > 0) {
+            let barrier = state.retire_barrier();
+            if existing.normals_geom_len > 0 {
+                state
+                    .geom_pool
+                    .retire(existing.normals_geom_off, existing.normals_geom_len, barrier);
+            }
+            if existing.normals_data_len > 0 {
+                state
+                    .data_pool
+                    .retire(existing.normals_data_off, existing.normals_data_len, barrier);
+            }
+            existing.normals_geom_off = 0;
+            existing.normals_geom_len = 0;
+            existing.normals_data_off = 0;
+            existing.normals_data_len = 0;
+        }
         let res = AllocatedAs {
             gpu_va: existing.gpu_va,
             mirror_gpu_va: existing.mirror_tlas.as_ref().map(|m| m.gpu_va),
@@ -8679,7 +9959,7 @@ fn allocate_or_reuse_as(
         };
         drop(map);
         if mirror_replaced {
-            crate::descriptor::host::bump_buffer_view_cache_epoch();
+            state.note_tlas_va_changed(guest_key);
         }
         return Some(res);
     }
@@ -8689,7 +9969,10 @@ fn allocate_or_reuse_as(
         min_bytes
     };
     let (buffer, slice, gpu_va) = state.slabs.alloc(host, tier, alloc_bytes)?;
-    let mirror_tlas = if want_mirror {
+    let had_old_mirror = map
+        .get(&guest_key)
+        .is_some_and(|e| e.kind == AsKind::Tlas && e.mirror_tlas.is_some());
+    let mirror_tlas = if kind == AsKind::Tlas && (want_mirror || had_old_mirror) {
         let m_bytes = min_bytes.max(DEFAULT_MIRROR_TLAS_RESERVE);
         state
             .slabs
@@ -8715,6 +9998,7 @@ fn allocate_or_reuse_as(
         gpu_va,
         mirror_tlas,
         kind,
+        is_static,
         flags,
         num_instances,
         built: true,
@@ -8723,7 +10007,7 @@ fn allocate_or_reuse_as(
         update_scratch_bytes,
         consecutive_refits,
         compacted_size: 0,
-        last_seen_tlas_epoch: AtomicU64::new(cur_epoch),
+        last_seen_frame: AtomicU64::new(cur_frame),
         geom_va_hash: 0,
         last_built_source_epoch: 0,
         normals_geom_off: 0,
@@ -8736,7 +10020,7 @@ fn allocate_or_reuse_as(
     }
     drop(map);
     if kind == AsKind::Tlas {
-        crate::descriptor::host::bump_buffer_view_cache_epoch();
+        state.note_tlas_va_changed(guest_key);
     }
     Some(allocated)
 }
@@ -8847,7 +10131,7 @@ fn decode_static_bvh4_nodes(guest_key: u64, generation: u64, data: &[u8]) -> Opt
         let (verts, dw12, prim0, prim1, dw15) = parse_node(node_idx);
         let geom_idx = (dw12 >> 8) as usize;
         let is_opaque = (dw12 & 1) != 0;
-        let has_tri1 = (dw12 & 0x80) != 0;
+        let has_tri1 = prim1 != u32::MAX;
 
         let t0 = decode_node_triangle(&verts, [0, 1, 2], dw15 & 0xFF);
         let t1 = if has_tri1 {
@@ -8892,8 +10176,47 @@ fn decode_static_bvh4_nodes(guest_key: u64, generation: u64, data: &[u8]) -> Opt
         }
     }
 
-    if !any_tri || !needs_upgrade {
+    if !any_tri {
         return None;
+    }
+
+    // Single-geometry opaque sequential static BLASes are already bit-exact with Frame 0's
+    // host BLAS geometry, so skip vertex scatter & BLAS rebuild (`needs_blas_rebuild = false`),
+    // but ALWAYS compute packed octahedral triangle normals so ceilings and walls never fall
+    // back to `(0, 0, +1)` in `SLOT_DXR_NORMALS`!
+    if !needs_upgrade {
+        let prim_count = (geoms[0].max_prim as usize) + 1;
+        if prim_count > MAX_UPGRADE_TRIS {
+            return None;
+        }
+        let mut normals_data = vec![victory_shader::emit::DXR_NORMALS_FALLBACK; prim_count];
+        let pack_tri = |tri: [[f32; 3]; 3]| -> u32 {
+            let e1 = [tri[1][0] - tri[0][0], tri[1][1] - tri[0][1], tri[1][2] - tri[0][2]];
+            let e2 = [tri[2][0] - tri[0][0], tri[2][1] - tri[0][1], tri[2][2] - tri[0][2]];
+            let nx = e1[1] * e2[2] - e1[2] * e2[1];
+            let ny = e1[2] * e2[0] - e1[0] * e2[2];
+            let nz = e1[0] * e2[1] - e1[1] * e2[0];
+            victory_shader::emit::pack_oct_normal_u32(nx, ny, nz)
+        };
+        for node_idx in 0..node_count {
+            let (verts, _dw12, prim0, prim1, dw15) = parse_node(node_idx);
+            let has_tri1 = prim1 != u32::MAX;
+            if let Some(tri0) = decode_node_triangle(&verts, [0, 1, 2], dw15 & 0xFF) {
+                normals_data[prim0 as usize] = pack_tri(tri0);
+            }
+            if has_tri1 && let Some(tri1) = decode_node_triangle(&verts, [1, 3, 2], (dw15 >> 8) & 0xFF) {
+                normals_data[prim1 as usize] = pack_tri(tri1);
+            }
+        }
+        return Some(PendingStaticUpgrade {
+            guest_key,
+            generation,
+            needs_blas_rebuild: false,
+            geometries: Vec::new(),
+            vertices: Vec::new(),
+            geom_table: vec![0],
+            normals_data,
+        });
     }
 
     let mut total_tris = 0usize;
@@ -8920,7 +10243,7 @@ fn decode_static_bvh4_nodes(guest_key: u64, generation: u64, data: &[u8]) -> Opt
     for node_idx in 0..node_count {
         let (verts, dw12, prim0, prim1, dw15) = parse_node(node_idx);
         let geom_idx = (dw12 >> 8) as usize;
-        let has_tri1 = (dw12 & 0x80) != 0;
+        let has_tri1 = prim1 != u32::MAX;
 
         if let Some(tri0) = decode_node_triangle(&verts, [0, 1, 2], dw15 & 0xFF) {
             let slot = (geom_tri_offsets[geom_idx] + prim0 as usize) * 3;
@@ -8968,6 +10291,7 @@ fn decode_static_bvh4_nodes(guest_key: u64, generation: u64, data: &[u8]) -> Opt
     Some(PendingStaticUpgrade {
         guest_key,
         generation,
+        needs_blas_rebuild: true,
         geometries: upgraded_geoms,
         vertices,
         geom_table,
@@ -9016,9 +10340,10 @@ mod tests {
             [4.0, 0.0, 0.0],
         ];
         // id_byte: canonical [0,1,2] is i=1, j=2 -> (2<<2)|1 = 0x09; rotated [1,2,0] is i=2, j=0 -> (0<<2)|2 = 0x02.
-        let n0 = make_node(v, (0 << 8) | 0x80 | 1, 0, 1, 0x09 | (0x09 << 8));
+        // Real console BVH4 LeafRehydration nodes NEVER set bit 7 of dw12; tri1 presence is prim1 != u32::MAX.
+        let n0 = make_node(v, (0 << 8) | 1, 0, 1, 0x09 | (0x09 << 8));
         // Geometry 2 (non-opaque, leaving geometry 1 empty), sparse prim0=5 (rotated), prim1=2 (canonical).
-        let n1 = make_node(v, (2 << 8) | 0x80, 5, 2, 0x02 | (0x09 << 8));
+        let n1 = make_node(v, 2 << 8, 5, 2, 0x02 | (0x09 << 8));
         let dump = pack_dump(2, 128, 2, &[n0, n1]);
 
         let upg = decode_static_bvh4_nodes(0x1000, 7, &dump).expect("upgrade expected");
@@ -9062,17 +10387,192 @@ mod tests {
     }
 
     #[test]
-    fn decode_skips_when_frame0_already_exact_and_upgrades_on_reorder() {
-        let v = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
-        let exact = make_node(v, (0 << 8) | 0x80 | 1, 0, 1, 0x09 | (0x09 << 8));
-        assert!(decode_static_bvh4_nodes(0x3000, 1, &pack_dump(1, 64, 1, &[exact])).is_none());
+    fn decode_extracts_normals_only_when_frame0_already_exact_and_upgrades_on_reorder() {
+        // Ceiling quad facing straight DOWN (-Z): v0=(0,0,3), v1=(0,1,3), v2=(1,0,3), v3=(1,1,3).
+        // tri0 [v0,v1,v2]: cross((0,1,0), (1,0,0)) = (0, 0, -1) != fallback (0, 0, +1)!
+        // tri1 [v1,v3,v2]: cross((1,0,0), (1,-1,0)) = (0, 0, -1)!
+        let ceil_v = [
+            [0.0, 0.0, 3.0],
+            [0.0, 1.0, 3.0],
+            [1.0, 0.0, 3.0],
+            [1.0, 1.0, 3.0],
+        ];
+        let exact = make_node(ceil_v, (0 << 8) | 1, 0, 1, 0x09 | (0x09 << 8));
+        let norm_only = decode_static_bvh4_nodes(0x3000, 1, &pack_dump(1, 64, 1, &[exact]))
+            .expect("single-geom opaque static BLAS must still extract normals");
+        assert!(!norm_only.needs_blas_rebuild, "frame-0 exact BLAS must not force a full BLAS rebuild");
+        assert!(norm_only.geometries.is_empty());
+        assert!(norm_only.vertices.is_empty());
+        assert_eq!(norm_only.geom_table, vec![0]);
+        assert_eq!(norm_only.normals_data.len(), 2);
+        let expected_down = victory_shader::emit::pack_oct_normal_u32(0.0, 0.0, -1.0);
+        assert_ne!(expected_down, victory_shader::emit::DXR_NORMALS_FALLBACK);
+        assert_eq!(norm_only.normals_data[0], expected_down);
+        assert_eq!(norm_only.normals_data[1], expected_down);
 
-        // Same single opaque geometry, but PrimitiveIndex swapped -> must upgrade.
-        let swapped = make_node(v, (0 << 8) | 0x80 | 1, 1, 0, 0x09 | (0x09 << 8));
+        // Absent tri1 (dw14 == u32::MAX, as LeafRehydration emits for 1-triangle leaves): only prim0 decoded.
+        let single_tri = make_node(ceil_v, (0 << 8) | 1, 0, u32::MAX, 0x09 | (0x09 << 8));
+        let single_norm = decode_static_bvh4_nodes(0x3001, 1, &pack_dump(1, 64, 1, &[single_tri]))
+            .expect("single-tri node must decode prim0 only");
+        assert!(!single_norm.needs_blas_rebuild);
+        assert_eq!(single_norm.normals_data.len(), 1);
+        assert_eq!(single_norm.normals_data[0], expected_down);
+
+        // Same single opaque geometry, but PrimitiveIndex swapped -> must perform full BLAS rebuild.
+        let v = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
+        let swapped = make_node(v, (0 << 8) | 1, 1, 0, 0x09 | (0x09 << 8));
         let upg = decode_static_bvh4_nodes(0x3000, 1, &pack_dump(1, 64, 1, &[swapped]))
             .expect("reordered prims must upgrade");
+        assert!(upg.needs_blas_rebuild);
         assert_eq!(&upg.vertices[0..3], &[v[1], v[3], v[2]]);
         assert_eq!(&upg.vertices[3..6], &[v[0], v[1], v[2]]);
+    }
+
+    #[test]
+    fn compacted_size_postbuild_dedupe_prevents_duplicate_info_type() {
+        let mut empty = Vec::new();
+        assert!(append_or_reuse_compacted_postbuild(&mut empty, 0x2000));
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].DestBuffer, 0x2000);
+        assert_eq!(
+            empty[0].InfoType,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE
+        );
+
+        // Non-compacted InfoType present: still appends COMPACTED_SIZE once.
+        let mut with_other = vec![D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: 0x3000,
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_CURRENT_SIZE,
+        }];
+        assert!(append_or_reuse_compacted_postbuild(&mut with_other, 0x4000));
+        assert_eq!(with_other.len(), 2);
+
+        // Title already requested COMPACTED_SIZE (InfoType 0): MUST NOT push a duplicate (ERROR id=1158).
+        let mut with_title_compacted = vec![D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: 0x5000,
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+        }];
+        assert!(!append_or_reuse_compacted_postbuild(&mut with_title_compacted, 0x6000));
+        assert_eq!(with_title_compacted.len(), 1);
+        assert_eq!(with_title_compacted[0].DestBuffer, 0x5000);
+        let compacted_count = with_title_compacted
+            .iter()
+            .filter(|d| {
+                d.InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE
+            })
+            .count();
+        assert_eq!(compacted_count, 1);
+    }
+
+    #[test]
+    fn dxr_normals_64_tlas_layout_eviction_oom_rollback_and_sweep_reclaim() {
+        use victory_shader::emit::{
+            DXR_NORMALS_DATA_BASE, DXR_NORMALS_GEOM_BASE, DXR_NORMALS_MAX_TLAS,
+            DXR_NORMALS_TLAS_STRIDE, DXR_NORMALS_WORDS,
+        };
+        assert_eq!(DXR_NORMALS_MAX_TLAS, 64);
+        assert_eq!(DXR_NORMALS_TLAS_STRIDE, 16_384);
+        assert_eq!(DXR_NORMALS_GEOM_BASE, 1 + 64 * 16_384);
+        assert!(DXR_NORMALS_DATA_BASE > DXR_NORMALS_GEOM_BASE);
+        assert_eq!(DXR_NORMALS_WORDS, 33_554_432);
+
+        // 64 distinct TLAS VAs must fit with zero evictions; 65th evicts slot 0.
+        let mut slots = [0u64; DXR_NORMALS_MAX_TLAS as usize];
+        let mut next = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for i in 1..=64u64 {
+            let va = i << 16;
+            let (base, evicted) = tlas_meta_base_in(&mut slots, &mut next, va);
+            assert!(evicted.is_none(), "slot {i} must not evict within 64 TLASes");
+            assert!(base >= 1 && base + DXR_NORMALS_TLAS_STRIDE <= DXR_NORMALS_GEOM_BASE);
+            assert!(seen.insert(base), "TLAS base {base} must be unique");
+        }
+        let (evict_base, evicted) = tlas_meta_base_in(&mut slots, &mut next, 65u64 << 16);
+        assert_eq!(evict_base, 1);
+        assert_eq!(evicted, Some((0, 1u64 << 16)));
+
+        // Verify `alloc_normals_slices` direct single-geom path, OOM partial-alloc rollback,
+        // and full `geom_pool` / `data_pool` reclaim on `sweep_unreachable_blases_in`.
+        let mut state = DxrState::new();
+        // Direct single-geom shortcut uses Region 2 directly (`>= DXR_NORMALS_DATA_BASE`) and 0 geom words.
+        let (go_single, do_single) = state.alloc_normals_slices(0, 100).expect("single-geom alloc");
+        assert_eq!(go_single, do_single);
+        assert!(go_single >= DXR_NORMALS_DATA_BASE);
+        assert_eq!(state.geom_pool.allocated_words(), 0);
+        assert_eq!(state.data_pool.allocated_words(), 100);
+
+        // Partial OOM rollback: requesting more data words than remaining capacity must NOT leak geom_pool!
+        let oom_before = NORMALS_OOM.load(Ordering::Relaxed);
+        let huge_data = state.data_pool.capacity_words();
+        assert!(state.alloc_normals_slices(8, huge_data).is_none());
+        assert_eq!(state.geom_pool.allocated_words(), 0, "geom_pool must roll back on data_pool OOM");
+        assert_eq!(state.data_pool.allocated_words(), 100);
+        assert!(NORMALS_OOM.load(Ordering::Relaxed) > oom_before);
+
+        // Multi-geom allocation + retirement + drain reclaims both pools back to 0.
+        let (go_multi, do_multi) = state.alloc_normals_slices(4, 250).expect("multi-geom alloc");
+        assert!(go_multi >= DXR_NORMALS_GEOM_BASE && go_multi < DXR_NORMALS_DATA_BASE);
+        assert!(do_multi >= DXR_NORMALS_DATA_BASE);
+        assert_eq!(state.geom_pool.allocated_words(), 4);
+        assert_eq!(state.data_pool.allocated_words(), 350);
+
+        state.geom_pool.retire(go_multi, 4, RetireBarrier::new(2, 2, 0));
+        state.data_pool.retire(do_multi, 250, RetireBarrier::new(2, 2, 0));
+        state.data_pool.retire(do_single, 100, RetireBarrier::new(2, 2, 0));
+        state.geom_pool.drain_retired(2, 2, 0);
+        state.data_pool.drain_retired(2, 2, 0);
+        assert_eq!(state.geom_pool.allocated_words(), 0);
+        assert_eq!(state.data_pool.allocated_words(), 0);
+        assert_eq!(state.geom_pool.used, DXR_NORMALS_GEOM_BASE);
+        assert_eq!(state.data_pool.used, DXR_NORMALS_DATA_BASE);
+
+        // Also test sweep_unreachable_blases_in reclaims normals pools of evicted dynamic BLASes.
+        if let Some(host) = host() {
+            let mut map: HashMap<u64, HostAs> = HashMap::new();
+            state.present_frame = 10;
+            let key = 0x1_0009_0000u64;
+            let (buffer, slice, gpu_va) = state
+                .slabs
+                .alloc(host, SlabTier::TransientDynamicTlas, 4096)
+                .expect("alloc test BLAS slice");
+            let (ng_off, nd_off) = state.alloc_normals_slices(3, 64).expect("alloc normals");
+            state.insert_blas_hash(key, gpu_va, ng_off);
+            let slot = *state.blas_key_to_slot.get(&key).expect("dense slot");
+            map.insert(
+                key,
+                HostAs {
+                    buffer,
+                    slice,
+                    gpu_va,
+                    mirror_tlas: None,
+                    kind: AsKind::Blas,
+                    is_static: false,
+                    flags: 0,
+                    num_instances: 0,
+                    built: true,
+                    generation: 1,
+                    topo_hash: 0,
+                    update_scratch_bytes: 0,
+                    consecutive_refits: 0,
+                    compacted_size: 0,
+                    last_seen_frame: AtomicU64::new(10),
+                    geom_va_hash: 0,
+                    last_built_source_epoch: 0,
+                    normals_geom_off: ng_off,
+                    normals_geom_len: 3,
+                    normals_data_off: nd_off,
+                    normals_data_len: 64,
+                },
+            );
+            let mut gpu_frames = vec![0u32; BLAS_EPOCH_SLOTS];
+            gpu_frames[slot as usize] = 10;
+            merge_gpu_blas_epochs_in(&mut state, &map, 900, &gpu_frames);
+            assert_eq!(sweep_unreachable_blases_in(&mut state, &mut map, 1000), 1);
+            state.geom_pool.drain_retired(2000, 2000, u64::MAX);
+            state.data_pool.drain_retired(2000, 2000, u64::MAX);
+            assert_eq!(state.geom_pool.allocated_words(), 0);
+            assert_eq!(state.data_pool.allocated_words(), 0);
+        }
     }
 
     #[test]
@@ -9120,26 +10620,26 @@ mod tests {
         assert_eq!(d, SlabSlice { tier: SlabTier::TransientDynamicTlas, slab_idx: 0, offset: 1024, size: 1024 });
         assert_eq!(va_a, 1u64 << 32);
 
-        // Defer-retire `b` (BLAS: requires tlas_epoch >= 3 && sub_seq >= 3 && dxr_fence >= 4)
-        // and `d` (non-TLAS: requires sub_seq >= 2 && dxr_fence >= 0).
-        alloc.retire(b, 3, 3, 4);
-        alloc.retire(d, 0, 2, 0);
+        // Defer-retire `b` (requires present_frame >= 3 && direct_fence >= 3 && dxr_fence >= 4)
+        // and `d` (requires direct_fence >= 2 && dxr_fence >= 0).
+        alloc.retire(b, RetireBarrier::new(3, 3, 4));
+        alloc.retire(d, RetireBarrier::new(0, 2, 0));
 
-        // Neither is released at (tlas=1, sub=1, dxr=10).
+        // Neither is released at (present=1, direct=1, dxr=10).
         assert_eq!(alloc.drain_retired(1, 1, 10), 0);
         assert_eq!(alloc.slabs[0].as_ref().unwrap().free, Vec::<(u64, u64)>::new());
         assert_eq!(alloc.slabs[0].as_ref().unwrap().used, 2048);
 
-        // At (tlas=1, sub=2, dxr=0), `d` (tail) is released without being blocked by `b` and folds back into `used`.
+        // At (present=1, direct=2, dxr=0), `d` (tail) is released without being blocked by `b` and folds back into `used`.
         assert_eq!(alloc.drain_retired(1, 2, 0), 1);
         assert_eq!(alloc.slabs[0].as_ref().unwrap().used, 1024);
         assert!(alloc.slabs[0].as_ref().unwrap().free.is_empty());
 
-        // At (tlas=2, sub=3, dxr=4), `b` is still retained because tlas_epoch < 3.
+        // At (present=2, direct=3, dxr=4), `b` is still retained because present_frame < 3.
         assert_eq!(alloc.drain_retired(2, 3, 4), 0);
-        // At (tlas=3, sub=3, dxr=3), `b` is still retained because dxr_fence < 4 (Spec-Trap #16).
+        // At (present=3, direct=3, dxr=3), `b` is still retained because dxr_fence < 4 (Spec-Trap #16).
         assert_eq!(alloc.drain_retired(3, 3, 3), 0);
-        // At (tlas=3, sub=3, dxr=4), `b` is freed into the free list.
+        // At (present=3, direct=3, dxr=4), `b` is freed into the free list.
         assert_eq!(alloc.drain_retired(3, 3, 4), 1);
         assert_eq!(alloc.slabs[0].as_ref().unwrap().free, vec![(256, 512)]);
 
@@ -9150,7 +10650,7 @@ mod tests {
         assert_eq!(alloc.slabs[0].as_ref().unwrap().used, 0);
         assert!(alloc.slabs[0].as_ref().unwrap().free.is_empty());
 
-        // Reclaiming an empty 32 MiB slab releases it cleanly and reuses its slot index on next alloc.
+        // Reclaiming an empty 8 MiB slab releases it cleanly and reuses its slot index on next alloc.
         let reclaimed = alloc.reclaim_empty_slabs();
         assert_eq!(reclaimed, vec![(0usize, AS_SLAB_SIZE)]);
         assert!(alloc.slabs[0].is_none());
@@ -9252,12 +10752,12 @@ mod tests {
         assert_eq!(compacted.offset, 256 * 1024);
         assert_eq!(compacted.size, 128 * 1024);
 
-        // Old uncompacted slice retired at tlas_epoch=5, sub_seq=10, dxr_fence=8 -> releases at (7, 12, 10).
-        alloc.retire(uncompacted, 7, 12, 10);
-        assert_eq!(alloc.drain_retired(6, 12, 10), 0);
-        assert_eq!(alloc.drain_retired(7, 11, 10), 0);
-        assert_eq!(alloc.drain_retired(7, 12, 9), 0);
-        assert_eq!(alloc.drain_retired(7, 12, 10), 1);
+        // Old uncompacted slice retired behind RetireBarrier(present=8, direct=11, dxr=9).
+        alloc.retire(uncompacted, RetireBarrier::new(8, 11, 9));
+        assert_eq!(alloc.drain_retired(7, 11, 9), 0);
+        assert_eq!(alloc.drain_retired(8, 10, 9), 0);
+        assert_eq!(alloc.drain_retired(8, 11, 8), 0);
+        assert_eq!(alloc.drain_retired(8, 11, 9), 1);
 
         // Reclaimed 256 KiB hole is immediately reused by the next static BLAS allocation.
         let (_, reused, _) = alloc.alloc_with(256 * 1024, make).unwrap();
@@ -9287,10 +10787,10 @@ mod tests {
         assert_eq!((a, b, c), (100, 110, 120));
         assert_eq!(pool.alloc(1), None);
 
-        // Retire `a` and `b` at different epochs; draining coalesces them into one 20-word block
-        // only once tlas_epoch, sub_seq, AND dxr_fence all pass.
-        pool.retire(a, 10, 5, 10, 7);
-        pool.retire(b, 10, 5, 10, 7);
+        // Retire `a` and `b`; draining coalesces them into one 20-word block
+        // only once present_frame, direct_fence, AND dxr_fence all pass.
+        pool.retire(a, 10, RetireBarrier::new(5, 10, 7));
+        pool.retire(b, 10, RetireBarrier::new(5, 10, 7));
         pool.drain_retired(4, 10, 7);
         assert_eq!(pool.alloc(10), None);
         pool.drain_retired(5, 10, 6);
@@ -9299,7 +10799,7 @@ mod tests {
         assert_eq!(pool.alloc(20), Some(100));
 
         // Tail free rewinds bump pointer cleanly.
-        pool.retire(c, 10, 6, 11, 8);
+        pool.retire(c, 10, RetireBarrier::new(6, 11, 8));
         pool.drain_retired(6, 11, 7);
         assert_eq!(pool.used, 130);
         pool.drain_retired(6, 11, 8);
@@ -9875,8 +11375,12 @@ mod tests {
         let mut state = DxrState::new();
         let mut map: HashMap<u64, HostAs> = HashMap::new();
 
-        // Simulate 3 resident BLASes created at epoch 10, registered in `blas_table` + dense slots.
-        state.tlas_build_epoch = 10;
+        // Simulate 3 resident dynamic BLASes created at frame 10, registered in `blas_table` + dense slots.
+        state.present_frame = 100;
+        state.last_direct_fence = 500;
+        state.last_dxr_fence = 250;
+        state.track_direct_fence = true;
+        state.track_dxr_fence = true;
         let keys = [0x1_0001_0000u64, 0x1_0002_0000, 0x1_0003_0000];
         let mut slots = [0u32; 3];
         for (i, &k) in keys.iter().enumerate() {
@@ -9894,6 +11398,7 @@ mod tests {
                     gpu_va,
                     mirror_tlas: None,
                     kind: AsKind::Blas,
+                    is_static: false,
                     flags: 0,
                     num_instances: 0,
                     built: true,
@@ -9902,7 +11407,7 @@ mod tests {
                     update_scratch_bytes: 0,
                     consecutive_refits: 0,
                     compacted_size: 0,
-                    last_seen_tlas_epoch: AtomicU64::new(10),
+                    last_seen_frame: AtomicU64::new(10),
                     geom_va_hash: 0,
                     last_built_source_epoch: 0,
                     normals_geom_off: 0,
@@ -9913,37 +11418,40 @@ mod tests {
             );
         }
 
-        // Advance to epoch 1000 while `guest_shadow.written() == true` EVERY frame
-        // (`last_unreadable_tlas_epoch == tlas_build_epoch`, which previously broke GC permanently!).
-        state.tlas_build_epoch = 1000;
-        state.last_unreadable_tlas_epoch = 1000;
-        state.last_readable_tlas_scan_epoch = 0;
+        // Advance to frame 1000 while `guest_shadow.written() == true` EVERY frame
+        // (`last_unreadable_tlas_frame == 1000`, which previously broke GC permanently!).
+        state.last_unreadable_tlas_frame = 1000;
+        state.last_readable_tlas_scan_frame = 0;
 
         // Before any GPU readback completes, sweep stays conservative (0 evicted).
-        assert_eq!(sweep_unreachable_blases_in(&mut state, &mut map), 0);
+        assert_eq!(sweep_unreachable_blases_in(&mut state, &mut map, 1000), 0);
 
-        // GPU async readback at epoch 900 reports BLAS 0 was touched at epoch 880,
-        // BLAS 1 was last touched at epoch 200 (< 900 - 600 = 300), and BLAS 2 was never touched again (0).
-        let mut gpu_epochs = vec![0u32; BLAS_EPOCH_SLOTS];
-        gpu_epochs[slots[0] as usize] = 880;
-        gpu_epochs[slots[1] as usize] = 200;
-        merge_gpu_blas_epochs_in(&mut state, &map, 900, &gpu_epochs);
-        assert_eq!(state.last_gpu_liveness_epoch, 900);
+        // GPU async readback at frame 900 reports BLAS 0 was touched at frame 880,
+        // BLAS 1 was last touched at frame 200 (< 900 - 600 = 300), and BLAS 2 was never touched again (0).
+        let mut gpu_frames = vec![0u32; BLAS_EPOCH_SLOTS];
+        gpu_frames[slots[0] as usize] = 880;
+        gpu_frames[slots[1] as usize] = 200;
+        merge_gpu_blas_epochs_in(&mut state, &map, 900, &gpu_frames);
+        assert_eq!(state.last_gpu_liveness_frame, 900);
 
-        // Sweep MUST evict BLAS 1 and BLAS 2 even while `last_unreadable_tlas_epoch == 1000`!
-        let evicted = sweep_unreachable_blases_in(&mut state, &mut map);
+        // Sweep MUST evict dynamic BLAS 1 and BLAS 2 even while `last_unreadable_tlas_frame == 1000`!
+        let evicted = sweep_unreachable_blases_in(&mut state, &mut map, 1000);
         assert_eq!(evicted, 2);
-        assert!(map.contains_key(&keys[0]), "live BLAS touched at GPU epoch 880 must survive");
-        assert!(!map.contains_key(&keys[1]), "stale BLAS last touched at epoch 200 must be evicted");
-        assert!(!map.contains_key(&keys[2]), "dead BLAS untouched since epoch 10 must be evicted");
+        assert!(map.contains_key(&keys[0]), "live BLAS touched at GPU frame 880 must survive");
+        assert!(!map.contains_key(&keys[1]), "stale BLAS last touched at frame 200 must be evicted");
+        assert!(!map.contains_key(&keys[2]), "dead BLAS untouched since frame 10 must be evicted");
         assert!(lookup_blas_hash_in(&state.blas_table, keys[0]).is_some());
         assert_eq!(lookup_blas_hash_in(&state.blas_table, keys[1]), None);
         assert_eq!(lookup_blas_hash_in(&state.blas_table, keys[2]), None);
-        // Retired slots are deferred until GPU fences pass, then recycled cleanly.
+        // Retired slots are deferred until present_frame + 3 && direct_fence + 1 && dxr_fence + 1 pass.
         assert_eq!(state.retired_epoch_slots.len(), 2);
-        state.drain_retired_epoch_slots(1001, 100, u64::MAX);
+        state.drain_retired_epoch_slots(102, 501, 251);
         assert!(state.blas_slot_free.is_empty());
-        state.drain_retired_epoch_slots(1002, 100, u64::MAX);
+        state.drain_retired_epoch_slots(103, 500, 251);
+        assert!(state.blas_slot_free.is_empty());
+        state.drain_retired_epoch_slots(103, 501, 250);
+        assert!(state.blas_slot_free.is_empty());
+        state.drain_retired_epoch_slots(103, 501, 251);
         assert_eq!(state.blas_slot_free.len(), 2);
     }
 
@@ -10081,5 +11589,407 @@ mod tests {
         cull_epochs[slot_b] = 45;
         merge_gpu_tlas_cull_epochs(&mut state, 45, &cull_epochs);
         assert!(state.tlas_needs_mirror_with(tlas_b, true, true));
+    }
+
+    #[test]
+    fn multi_tlas_same_frame_retirement_waits_for_three_presents_and_both_fences() {
+        let mut alloc = SlabAllocator::<usize>::new(SlabTier::TransientDynamicTlas);
+        let make = |_slab_size: u64, slab_idx: usize| -> Option<(usize, u64)> {
+            Some((slab_idx, (slab_idx as u64 + 1) << 32))
+        };
+
+        // Frame 10, DirectQ fence 100, DXR fence 50: allocate BLAS_X_old and retire it during TLAS #1.
+        let (_, blas_old, _) = alloc.alloc_with(65_536, make).unwrap();
+        let (_, _blas_new, _) = alloc.alloc_with(65_536, make).unwrap();
+        let barrier = retire_barrier_for(10, 100, true, 50, true);
+        assert_eq!(barrier, RetireBarrier::new(13, 101, 51));
+        alloc.retire(blas_old, barrier);
+
+        // Building TLAS #2 and TLAS #3 within the SAME frame 10 advances DirectQ & DXR fences
+        // (and would previously have advanced `tlas_build_epoch` by +2 and freed `blas_old`!).
+        // `blas_old` MUST NOT be freed while `completed_present_frame == 10`.
+        assert_eq!(alloc.drain_retired(10, 103, 53), 0);
+        // Present 11 and Present 12 complete: still retained!
+        assert_eq!(alloc.drain_retired(11, 200, 100), 0);
+        assert_eq!(alloc.drain_retired(12, 300, 150), 0);
+        // Present 13 completes, but DirectQ fence has NOT passed 101 -> still retained!
+        assert_eq!(alloc.drain_retired(13, 100, 51), 0);
+        // Present 13 completes and DirectQ passes 101, but DXR fence has NOT passed 51 -> still retained!
+        assert_eq!(alloc.drain_retired(13, 101, 50), 0);
+        // Once ALL THREE hold (`present >= 13 && direct >= 101 && dxr >= 51`), `blas_old` frees cleanly!
+        assert_eq!(alloc.drain_retired(13, 101, 51), 1);
+        let (_, reused, _) = alloc.alloc_with(65_536, make).unwrap();
+        assert_eq!(reused, blas_old);
+    }
+
+    #[test]
+    fn bg_normals_write_sets_blocks_direct_shaders_and_wait_direct() {
+        assert_eq!(bg_batch_sync_flags(true), (true, true));
+        assert_eq!(bg_batch_sync_flags(false), (false, false));
+    }
+
+    #[test]
+    fn static_blases_never_timeout_evict_while_dynamic_blases_sweep_by_frame() {
+        let Some(host) = host() else {
+            return;
+        };
+        let mut state = DxrState::new();
+        let mut map: HashMap<u64, HostAs> = HashMap::new();
+
+        let static_key = 0x2_0001_0000u64;
+        let dyn_stale_key = 0x2_0002_0000u64;
+        let dyn_recent_key = 0x2_0003_0000u64;
+
+        let mut make_blas = |key: u64, is_static: bool, last_frame: u64| -> u32 {
+            let (buffer, slice, gpu_va) = state
+                .slabs
+                .alloc(host, SlabTier::TransientDynamicTlas, 4096)
+                .expect("alloc test BLAS slice");
+            state.insert_blas_hash(key, gpu_va, 0);
+            let slot = *state.blas_key_to_slot.get(&key).expect("dense slot");
+            map.insert(
+                key,
+                HostAs {
+                    buffer,
+                    slice,
+                    gpu_va,
+                    mirror_tlas: None,
+                    kind: AsKind::Blas,
+                    is_static,
+                    flags: 0,
+                    num_instances: 0,
+                    built: true,
+                    generation: 1,
+                    topo_hash: 0,
+                    update_scratch_bytes: 0,
+                    consecutive_refits: 0,
+                    compacted_size: 0,
+                    last_seen_frame: AtomicU64::new(last_frame),
+                    geom_va_hash: 0,
+                    last_built_source_epoch: 0,
+                    normals_geom_off: 0,
+                    normals_geom_len: 0,
+                    normals_data_off: 0,
+                    normals_data_len: 0,
+                },
+            );
+            slot
+        };
+
+        let _slot_static = make_blas(static_key, true, 1);
+        let slot_stale = make_blas(dyn_stale_key, false, 100);
+        let slot_recent = make_blas(dyn_recent_key, false, 500);
+
+        // Even after thousands of TLAS builds in early frames, frame-based sweep does NOT
+        // prematurely evict dynamic BLASes before `frame > 600`!
+        state.tlas_build_epoch = 5000;
+        let mut gpu_frames = vec![0u32; BLAS_EPOCH_SLOTS];
+        gpu_frames[slot_stale as usize] = 100;
+        gpu_frames[slot_recent as usize] = 500;
+        merge_gpu_blas_epochs_in(&mut state, &map, 550, &gpu_frames);
+        assert_eq!(sweep_unreachable_blases_in(&mut state, &mut map, 550), 0);
+        assert!(map.contains_key(&dyn_stale_key));
+
+        // At frame 1000 (cutoff = 1000 - 600 = 400):
+        // - `static_key` (last_seen_frame=1, untouched for 999 frames!) MUST survive.
+        // - `dyn_recent_key` (last_seen_frame=500 >= 400) MUST survive.
+        // - `dyn_stale_key` (last_seen_frame=100 < 400) MUST be swept.
+        merge_gpu_blas_epochs_in(&mut state, &map, 1000, &gpu_frames);
+        let evicted = sweep_unreachable_blases_in(&mut state, &mut map, 1000);
+        assert_eq!(evicted, 1);
+        assert!(map.contains_key(&static_key), "static BLAS must NEVER be timeout-evicted");
+        assert!(map.contains_key(&dyn_recent_key), "recent dynamic BLAS must survive");
+        assert!(!map.contains_key(&dyn_stale_key), "stale dynamic BLAS must be swept");
+    }
+
+    #[test]
+    fn can_skip_dynamic_normals_requires_matching_nonzero_source_epoch() {
+        // Identical non-zero source epoch on an unskinned, transform-free refit -> safe to skip.
+        assert!(can_skip_dynamic_normals(true, false, false, false, true, 0xCAFE, 0xCAFE));
+        // `in_place()` / unwatched buffer produces `cur_source_epoch == 0` -> MUST NOT skip!
+        assert!(!can_skip_dynamic_normals(true, false, false, false, true, 0, 0));
+        assert!(!can_skip_dynamic_normals(true, false, false, false, true, 0xCAFE, 0));
+        // CPU wrote updated animated vertices (`prev != cur`) -> MUST NOT skip!
+        assert!(!can_skip_dynamic_normals(true, false, false, false, true, 0xCAFE, 0xBEEF));
+        assert!(!can_skip_dynamic_normals(true, false, false, false, true, 0, 0xBEEF));
+        // Full rebuild, newly allocated normals, GPU-written VB, transform, or VA change -> MUST NOT skip.
+        assert!(!can_skip_dynamic_normals(false, false, false, false, true, 0xCAFE, 0xCAFE));
+        assert!(!can_skip_dynamic_normals(true, true, false, false, true, 0xCAFE, 0xCAFE));
+        assert!(!can_skip_dynamic_normals(true, false, true, false, true, 0xCAFE, 0xCAFE));
+        assert!(!can_skip_dynamic_normals(true, false, false, true, true, 0xCAFE, 0xCAFE));
+        assert!(!can_skip_dynamic_normals(true, false, false, false, false, 0xCAFE, 0xCAFE));
+    }
+
+    #[test]
+    fn word_pool_refcount_prevents_copy_as_clone_normals_uaf() {
+        let mut pool = WordPool::new(100, 140);
+        let src_off = pool.alloc(16).unwrap();
+        assert_eq!(src_off, 100);
+        assert!(!pool.is_shared(src_off));
+
+        // Cloning `src -> dst` bumps refcount to 2.
+        pool.add_ref(src_off, 16);
+        assert!(pool.is_shared(src_off));
+
+        // Retiring `src` decrements refcount back to 1 without freeing the words!
+        pool.retire(src_off, 16, RetireBarrier::new(1, 1, 1));
+        assert!(!pool.is_shared(src_off));
+        pool.drain_retired(100, 100, 100);
+        assert_eq!(pool.allocated_words(), 16, "dst still owns normals; must NOT be freed");
+        // Next allocation must NOT reuse `src_off`!
+        let other = pool.alloc(16).unwrap();
+        assert_eq!(other, 116);
+
+        // Once `dst` also retires and the barrier passes, `src_off` reclaims cleanly.
+        pool.retire(src_off, 16, RetireBarrier::new(5, 10, 8));
+        pool.drain_retired(4, 10, 8);
+        assert_eq!(pool.allocated_words(), 32);
+        pool.drain_retired(5, 10, 8);
+        assert_eq!(pool.allocated_words(), 16);
+        assert_eq!(pool.alloc(16), Some(src_off));
+    }
+
+    #[test]
+    fn total_dynamic_full_rebuild_budget_caps_mixed_rebuilds_at_four_while_permitting_refits() {
+        assert_eq!(AS_SLAB_SIZE, 8 << 20, "R3-E AS slab size must be 8 MiB");
+        let allow_upd = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+
+        // Frame with a burst of 12 mixed dynamic BLASes:
+        // - 3 brand-new BLASes (require full rebuild)
+        // - 3 topology-changed existing BLASes (require full rebuild)
+        // - 3 periodic-due existing BLASes (want periodic rebuild, can demote to refit)
+        // - 3 normal refit BLASes (always permitted!)
+        let mut full_rebuilds = 0u32;
+        let mut refits = 0u32;
+        let mut deferred = 0u32;
+
+        let make_existing = |i: u64, topo: u64, consec: u32| ExistingBlasRefitInfo {
+            gpu_va: 0x5000_0000 + (i << 12),
+            flags: fast_build | allow_upd,
+            built: true,
+            topo_hash: topo,
+            update_scratch_bytes: 4096,
+            consecutive_refits: consec,
+        };
+
+        let workload: Vec<(u64, u64, Option<ExistingBlasRefitInfo>)> = vec![
+            // 3 brand new
+            (0x1000, 0xA1, None),
+            (0x2000, 0xA2, None),
+            (0x3000, 0xA3, None),
+            // 3 topology changed (existing has different topo_hash)
+            (0x4000, 0xB1, Some(make_existing(4, 0x9999, 2))),
+            (0x5000, 0xB2, Some(make_existing(5, 0x9999, 2))),
+            (0x6000, 0xB3, Some(make_existing(6, 0x9999, 2))),
+            // 3 periodic due
+            (0x7000, 0xC1, Some(make_existing(7, 0xC1, DEFAULT_REFIT_PERIOD))),
+            (0x8000, 0xC2, Some(make_existing(8, 0xC2, DEFAULT_REFIT_PERIOD))),
+            (0x9000, 0xC3, Some(make_existing(9, 0xC3, DEFAULT_REFIT_PERIOD))),
+            // 3 regular refits
+            (0xA000, 0xD1, Some(make_existing(10, 0xD1, 5))),
+            (0xB000, 0xD2, Some(make_existing(11, 0xD2, 6))),
+            (0xC000, 0xD3, Some(make_existing(12, 0xD3, 7))),
+            // 2 late brand-new BLASes after budget exhaustion (must NEVER be dropped!)
+            (0xD000, 0xE1, None),
+            (0xE000, 0xE2, None),
+        ];
+
+        for (key, topo, existing) in workload {
+            let allow_full = full_rebuilds < MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME;
+            let d = decide_blas_refit_with_budget(
+                fast_build,
+                key,
+                0,
+                topo,
+                existing,
+                None,
+                true,
+                DEFAULT_REFIT_PERIOD,
+                allow_full,
+            );
+            if d.budget_deferred {
+                deferred += 1;
+            } else if d.is_refit {
+                refits += 1;
+            } else {
+                full_rebuilds += 1;
+            }
+        }
+
+        // 3 early brand-new + 1 topology-changed + 2 late brand-new = 6 full builds
+        // (brand-new BLASes are never dropped), 2 topology-changed existing BLASes deferred,
+        // and ALL 6 refits (3 demoted periodic + 3 normal) ran!
+        assert_eq!(full_rebuilds, MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME + 2);
+        assert_eq!(deferred, 2);
+        assert_eq!(refits, 6);
+    }
+
+    #[test]
+    fn slab_allocator_defrag_migrates_survivors_and_reclaims_sparse_slab() {
+        let mut alloc: SlabAllocator<u32> = SlabAllocator::new(SlabTier::StaticCompacted);
+        let mut next_id = 1u32;
+        let mut make = |sz: u64, idx: usize| -> Option<(u32, u64)> {
+            let id = next_id;
+            next_id += 1;
+            let _ = sz;
+            Some((id, (idx as u64 + 1) << 28))
+        };
+        // Fill slab 0 completely (4 × 2 MiB = 8 MiB) and allocate 2 MiB in slab 1.
+        let s0_a = alloc.alloc_with(2 << 20, &mut make).unwrap().1;
+        let s0_b = alloc.alloc_with(2 << 20, &mut make).unwrap().1;
+        let s0_c = alloc.alloc_with(2 << 20, &mut make).unwrap().1;
+        let s0_d = alloc.alloc_with(2 << 20, &mut make).unwrap().1;
+        let s1_a = alloc.alloc_with(2 << 20, &mut make).unwrap().1;
+        assert_eq!(s0_a.slab_idx, 0);
+        assert_eq!(s1_a.slab_idx, 1);
+
+        // Free 3 of 4 slices in slab 0 -> slab 0 has 2 MiB / 8 MiB = 25% live (< 30%).
+        alloc.free(s0_a);
+        alloc.free(s0_b);
+        alloc.free(s0_c);
+        let sparse = alloc.fragmented_slabs(SLAB_DEFRAG_OCCUPANCY_NUM, SLAB_DEFRAG_OCCUPANCY_DEN);
+        assert_eq!(sparse, vec![0, 1]);
+
+        // Migrate slab 0's lone survivor into another existing slab (slab 1) without allocating a 3rd slab.
+        let (dst_id, dst_slice, _) = alloc.alloc_excluding_slab(s0_d.size, s0_d.slab_idx).unwrap();
+        assert_eq!(dst_slice.slab_idx, 1);
+        assert_eq!(dst_id, 2);
+        assert_eq!(alloc.slabs.len(), 2);
+
+        // Retire old slice behind RetireBarrier, drain after GPU completion, and reclaim slab 0!
+        alloc.retire(s0_d, RetireBarrier::new(5, 10, 0));
+        assert!(alloc.reclaim_empty_slabs().is_empty());
+        assert_eq!(alloc.drain_retired(5, 10, 0), 1);
+        let reclaimed = alloc.reclaim_empty_slabs();
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0], (1, AS_SLAB_SIZE));
+        assert!(!parse_slab_defrag(None));
+        assert!(!parse_slab_defrag(Some("0")));
+        assert!(parse_slab_defrag(Some("1")));
+    }
+
+    #[test]
+    fn dynamic_rebuild_rotation_gives_all_deferred_existing_blases_a_turn() {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let keys: Vec<u64> = (0..8).map(|i| 0x1000 + i * 0x1000).collect();
+        let mut built_mask = 0u32;
+        let mut cursor = 0usize;
+
+        // Across two frames with cap=4 and brand-new builds interleaved, rotation must
+        // rebuild every single one of the 8 existing topology-changed BLASes.
+        for _frame in 0..2 {
+            let mut batch = keys.clone();
+            if cursor > 0 {
+                let rot = cursor % batch.len();
+                batch.rotate_left(rot);
+            }
+            let mut existing_rebuilds = 0u32;
+            let mut deferred = false;
+            // First process 6 brand-new BLASes: they must NOT consume `existing_rebuilds`.
+            for nb in 0..6u64 {
+                let d = decide_blas_refit_with_budget(
+                    fast_build,
+                    0x90000 + nb * 0x1000,
+                    0,
+                    0xCAFE,
+                    None,
+                    None,
+                    true,
+                    DEFAULT_REFIT_PERIOD,
+                    existing_rebuilds < MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME,
+                );
+                assert!(!d.budget_deferred);
+                assert!(!d.is_refit);
+            }
+            assert_eq!(existing_rebuilds, 0);
+
+            for (idx_key, key) in batch.into_iter().enumerate() {
+                let _ = idx_key;
+                let existing = Some(ExistingBlasRefitInfo {
+                    gpu_va: key,
+                    flags: fast_build | allow_update,
+                    built: true,
+                    topo_hash: 0x1111,
+                    update_scratch_bytes: 4096,
+                    consecutive_refits: 1,
+                });
+                let d = decide_blas_refit_with_budget(
+                    fast_build,
+                    key,
+                    0,
+                    0x2222,
+                    existing,
+                    None,
+                    true,
+                    DEFAULT_REFIT_PERIOD,
+                    existing_rebuilds < MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME,
+                );
+                if d.budget_deferred {
+                    deferred = true;
+                } else {
+                    existing_rebuilds += 1;
+                    let slot = ((key - 0x1000) / 0x1000) as u32;
+                    built_mask |= 1u32 << slot;
+                }
+            }
+            assert_eq!(existing_rebuilds, MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME);
+            assert!(deferred);
+            cursor = cursor.wrapping_add(MAX_DYNAMIC_FULL_REBUILDS_PER_FRAME as usize);
+        }
+        assert_eq!(built_mask, 0xFF, "all 8 dynamic BLASes must be rebuilt across 2 frames");
+    }
+
+    #[test]
+    fn static_bvh4_obb_center_scale_inverse_round_trips_forward_compression() {
+        // Mirrors `EXTRACT_BVH4_HLSL`'s `untransform_vert` against `LeafRehydration.ll` /
+        // `PT_WriteInstances` forward compression: `v_bvh = (M^T * v_obj - center) * scale`
+        // -> exact inverse `v_obj = M * (v_bvh / scale + center)`.
+        let r0 = [0.65328145f32, -0.65328145, 0.382683426];
+        let r1 = [0.756834865f32, 0.549728036, -0.353553385];
+        let r2 = [0.0205980688f32, 0.520598054, 0.853553355];
+        // Verify M is orthonormal (rows unit length & mutually orthogonal).
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        assert!((dot(r0, r0) - 1.0).abs() < 1e-5);
+        assert!((dot(r1, r1) - 1.0).abs() < 1e-5);
+        assert!((dot(r2, r2) - 1.0).abs() < 1e-5);
+        assert!(dot(r0, r1).abs() < 1e-5);
+        assert!(dot(r0, r2).abs() < 1e-5);
+        assert!(dot(r1, r2).abs() < 1e-5);
+
+        let v_obj = [12.5f32, -7.25, 3.75];
+        let center = [-1.5f32, 2.0, -0.5];
+        // Power-of-two per-axis scales encoded in `header.dw[15]` exponent bytes: 4.0, 0.5, 8.0.
+        let hdr_dw15: u32 = 0x8000_0000 | (129u32) | (126u32 << 8) | (130u32 << 16);
+        let sx = f32::from_bits((hdr_dw15 << 23) & 0x7F80_0000);
+        let sy = f32::from_bits((hdr_dw15 << 15) & 0x7F80_0000);
+        let sz = f32::from_bits((hdr_dw15 << 7) & 0x7F80_0000);
+        assert_eq!([sx, sy, sz], [4.0, 0.5, 8.0]);
+
+        // Forward: `v_rot = M^T * v_obj`, then `(v_rot - center) * scale`.
+        let v_rot = [
+            r0[0] * v_obj[0] + r1[0] * v_obj[1] + r2[0] * v_obj[2],
+            r0[1] * v_obj[0] + r1[1] * v_obj[1] + r2[1] * v_obj[2],
+            r0[2] * v_obj[0] + r1[2] * v_obj[1] + r2[2] * v_obj[2],
+        ];
+        let v_bvh = [
+            (v_rot[0] - center[0]) * sx,
+            (v_rot[1] - center[1]) * sy,
+            (v_rot[2] - center[2]) * sz,
+        ];
+
+        // Inverse: `u = v_bvh / scale + center`, `v_out = M * u` (rows `r0, r1, r2`).
+        let u = [v_bvh[0] / sx + center[0], v_bvh[1] / sy + center[1], v_bvh[2] / sz + center[2]];
+        let v_out = [dot(r0, u), dot(r1, u), dot(r2, u)];
+        for k in 0..3 {
+            assert!(
+                (v_out[k] - v_obj[k]).abs() < 1e-4,
+                "axis {k}: got {}, want {}",
+                v_out[k],
+                v_obj[k]
+            );
+        }
+        assert!(EXTRACT_BVH4_HLSL.contains("untransform_vert"));
     }
 }

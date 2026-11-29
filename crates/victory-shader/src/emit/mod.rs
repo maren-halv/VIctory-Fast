@@ -122,6 +122,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use rayquery_lift::{BvhLoopAudit, BvhShaderAudit, audit_bvh_program};
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_init_hoist_on, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
@@ -471,8 +472,9 @@ pub fn native_rt_fbt_two_pass() -> bool {
 
 /// Optional `InstanceInclusionMask` bitmask tagging `TRIANGLE_CULL_DISABLE` instances for
 /// exact 3-pass mask-split `FrontBackTrack` (`VICTORY_NATIVE_RT_FBT_SPLIT_MASK`, accepts
-/// hex like `0x02`, decimal, `1` -> `0x80`, or `0` to disable; default `0x02` pairing with
-/// `VICTORY_NATIVE_RT_CULL_MASK=tag:0x02`). Part of the translation: the shader cache keys on it.
+/// hex like `0x02`, decimal, `1` -> `0x80`, or `0` to disable; default `0` so no guest mask
+/// bit — such as bit `0x02` used by `CS_ScreenProbes_TraceRays_BVH_*` `0xDA` — is hijacked).
+/// Part of the translation: the shader cache keys on it.
 pub fn native_rt_fbt_split_mask() -> u8 {
     #[cfg(test)]
     if let Some(m) = lower::test_native_rt_fbt_split_mask() {
@@ -490,7 +492,7 @@ pub fn native_rt_fbt_split_mask() -> u8 {
 
 fn parse_fbt_split_mask(raw: Option<&str>) -> u8 {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return 0x02;
+        return 0;
     };
     let parsed = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
         u32::from_str_radix(hex, 16).ok()
@@ -1342,11 +1344,19 @@ fn emit_program(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
-        && let Some(psv) = c.part(FourCC::PSV0)
-    {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+    // (DexNom/VIctory 5f4c3df4.) Read declared interpolation modes from PSV0 for
+    // vertex/mesh outputs and pixel inputs so floats packed beside integers keep
+    // their row's constant mode instead of failing DXIL row-uniformity validation.
+    if let Some(psv) = c.part(FourCC::PSV0) {
+        match native.stage {
+            HwStage::Vs | HwStage::Ms => {
+                signature_interpolation(psv.data, native.stage, &mut outputs)?;
+            }
+            HwStage::Ps => {
+                signature_interpolation(psv.data, native.stage, &mut inputs)?;
+            }
+            _ => {}
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1421,15 +1431,17 @@ fn emit_program(
     Ok((shader, wave_size, has_anyhit_loop))
 }
 
-/// The title's vertex output interpolation lives in PSV0. A float packed
-/// beside an integer can be explicitly constant, as can a float on its own.
-/// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+/// The title's signature interpolation modes live in PSV0 (vertex/mesh outputs,
+/// pixel inputs). A float packed beside an integer can be explicitly constant,
+/// as can a float on its own. ISG1/OSG1 supply the physical rows and columns
+/// used to match both tables.
+fn signature_interpolation(
     mut data: &[u8],
-    outputs: &mut [container::SigElement],
+    stage: HwStage,
+    target: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated vertex pipeline validation data");
+        ShaderError::Malformed("truncated pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -1438,11 +1450,27 @@ fn vertex_output_interpolation(
     fn size(data: &mut &[u8]) -> Result<usize, ShaderError> {
         Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()) as usize)
     }
+    let expected_stage = match stage {
+        HwStage::Ps => 0u8,
+        HwStage::Vs => 1,
+        HwStage::Ms => 13,
+        _ => return Ok(()),
+    };
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 || info[24] != expected_stage {
+        return Ok(());
+    }
+    let nin = usize::from(info[28]);
+    let nout = usize::from(info[29]);
+    let (skip, take_count) = if stage == HwStage::Ps {
+        (0, nin)
+    } else {
+        (nin, nout)
+    };
+    if take_count == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1458,28 +1486,41 @@ fn vertex_output_interpolation(
     if stride < 16 {
         return Err(TRUNCATED);
     }
-    let count = usize::from(info[28]) + usize::from(info[29]);
+    let nprim = if stage == HwStage::Ms {
+        usize::from(info[30])
+    } else {
+        0
+    };
+    let count = nin + nout + nprim;
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    for record in elements.chunks_exact(stride).skip(skip).take(take_count) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for elem in target.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
                 && e.kind == record[11]
         }) {
-            output.interp = record[13];
+            elem.interp = record[13];
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn vertex_output_interpolation(
+    data: &[u8],
+    outputs: &mut [container::SigElement],
+) -> Result<(), ShaderError> {
+    signature_interpolation(data, HwStage::Vs, outputs)
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1583,7 +1624,7 @@ mod tests {
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
-    fn dump_dxil(container: &[u8]) -> Option<String> {
+    pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -3732,5 +3773,250 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+
+    /// 16-bit vertex inputs (`f16` and `u16` in `ISG1`) load as 32-bit DXIL inputs
+    /// and convert to the console's low-16-bit VGPR representation.
+    #[test]
+    fn sixteen_bit_vertex_inputs_unpack_and_validate() {
+        use crate::native::{HwStage, NativeProgram, StageIo, Usage, VsInput};
+        // v4 holds row 0 ch 0 (f16), v5 holds row 1 ch 0 (u16).
+        // Convert f16 in v4 to f32 (v_cvt_f32_f16 v6, v4) and export pos0 = (v6, v5, 0, 1).
+        let words: [u32; 7] = [
+            0x7E0C_1704, // v_cvt_f32_f16 v6, v4 (VOP1 op=0x0b, src0=v4=0x104 -> 0x7E00_0000 | 6<<17 | 0x0b<<9 | 0x104 = 0x7E0C_1704)
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E10_02F2, // v_mov_b32 v8, 1.0
+            0xF800_08CF, // exp pos0, v6, v5, v7, v8 done
+            0x0807_0506,
+            S_ENDPGM,
+            0xBF80_0000, // s_nop 0 (padding)
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 9,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![
+                    VsInput {
+                        usage: Usage::Generic,
+                        row: 0,
+                        mask: 1,
+                        vgpr: 4,
+                    },
+                    VsInput {
+                        usage: Usage::Generic,
+                        row: 1,
+                        mask: 1,
+                        vgpr: 5,
+                    },
+                ],
+                outputs: vec![],
+            },
+            code: words[..6].iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let in0 = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: true,
+        };
+        let in1 = SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 5,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: true,
+        };
+        let mut isg1 = container::signature(&[in0, in1], true);
+        // Patch console ISG1 component types to raw 6 (f16) and 4 (u16).
+        isg1[8 + 16..8 + 20].copy_from_slice(&6u32.to_le_bytes());
+        isg1[8 + 32 + 16..8 + 32 + 20].copy_from_slice(&4u32.to_le_bytes());
+        let out0 = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = container::signature(&[out0], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        validate(&shader);
+        #[cfg(windows)]
+        if let Some(ir) = super::tests::dump_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("dx.op.loadInput.f32") && ir.contains("dx.op.loadInput.i32"),
+                "expected 32-bit DXIL loads for half vertex inputs:\n{ir}"
+            );
+            assert!(
+                ir.contains("and i32") && ir.contains("65535"),
+                "expected 16-bit mask for u16 vertex input:\n{ir}"
+            );
+        }
+    }
+
+    /// `image_get_lod` on `Texture2DArray` (`dim=5`, `spatial=2`) must pass `undef`
+    /// for `coord2` in `dx.op.calculateLOD.f32`, not the array slice coordinate.
+    #[test]
+    fn array_texture_calculate_lod_passes_undef_for_slice_coord() {
+        use crate::native::{
+            HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+        };
+        // s[4..11] = Texture2DArray SRV (loaded from descriptor table at s2),
+        // s[12..15] = sampler (loaded from sampler table at s0).
+        let [e0, e1] = exp_mrt0(2);
+        let words: [u32; 11] = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF40C_0101, // s_load_dwordx8 s[4:11], s[2:3], 0x0 (soffset=NULL)
+            0xFA00_0000,
+            0xF408_0300, // s_load_dwordx4 s[12:15], s[0:1], 0x0 (soffset=NULL)
+            0xFA00_0000,
+            0xF180_0128, // image_get_lod v2, v[0:2], s[4:11], s[12:15] dmask:0x1 dim:2d_array
+            0x0061_0200,
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 2,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Sampler,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: PERSP_CENTER | (1 << 8),
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pos = element("SV_Position", 3, 0);
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let isg1 = container::signature(&[pos], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        validate(&shader);
+        #[cfg(windows)]
+        if let Some(ir) = super::tests::dump_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("dx.op.calculateLOD.f32") && ir.contains("float undef, i1 true"),
+                "expected undef coord2 in calculateLOD.f32:\n{ir}"
+            );
+        }
+    }
+
+    /// Divergent `s_wqm_b32` (`Atom::Quad`) in a pixel shader lowers to exact 2x2
+    /// quad-OR (`dx.op.quadOp.i32` across X and Y) rather than unconditional `true`.
+    #[test]
+    fn divergent_wqm_emits_exact_quad_op_mask() {
+        // v0 = SV_Position.x; compare v0 > 0.5 into vcc_lo, expand via s_wqm_b32 exec_lo, vcc_lo,
+        // write v2 = 1.0 under the WQM guard, restore exec, export v2.
+        let [e0, e1] = exp_mrt0(2);
+        let words: [u32; 9] = [
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xBE80_037E, // s_mov_b32 s0, exec_lo
+            0x7D88_00F0, // v_cmp_gt_f32 vcc_lo, 0.5, v0 (VOPC op=0x04 -> 0x7C00_0000 | 0x04<<17 | 0x00<<9 | 0xF0 = 0x7C08_00F0? Use v_cmp_lt_f32 vcc_lo, v0, 0.5: op=1)
+            0xBEFE_096A, // s_wqm_b32 exec_lo, vcc_lo
+            0x7E04_02F2, // v_mov_b32 v2, 1.0 (guarded by WQM)
+            0xBEFE_0300, // s_mov_b32 exec_lo, s0
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        // VOPC v_cmp_lt_f32_e32 vcc_lo, 0.5 (0xF0), v0: op=0x01, vsrc1=0, src0=0xF0
+        // Encoding: 0111110 (0x7C) | op(8)<<17 | vsrc1(8)<<9 | src0(9)
+        let mut w = words;
+        w[2] = 0x7C00_0000 | (0x01 << 17) | (0 << 9) | 0xF0;
+        let shader = pixel_with_inputs(&w, 1 << 8, &[element("SV_Position", 3, 0)]).unwrap();
+        let (features, _) = parts(&shader);
+        assert_ne!(features & 0x4000, 0, "expected WAVE_OPS feature bit for quadOp");
+        validate(&shader);
+        #[cfg(windows)]
+        if let Some(ir) = super::tests::dump_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("dx.op.quadOp.i32(i32 123") && ir.contains("i8 0") && ir.contains("i8 1"),
+                "expected exact quadOp ReadAcrossX + ReadAcrossY for Atom::Quad:\n{ir}"
+            );
+        }
     }
 }

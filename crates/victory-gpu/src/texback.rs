@@ -562,11 +562,19 @@ pub(crate) struct Target {
     ticket: Arc<Ticket>,
 }
 
+fn pipe_config() -> victory_formats::texture::PipeConfig {
+    match crate::console::current() {
+        crate::console::Console::SeriesX => victory_formats::texture::PipeConfig::SERIES_X,
+        crate::console::Console::SeriesS => victory_formats::texture::PipeConfig::SERIES_S,
+    }
+}
+
 impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
         let (layout, at, size) = crate::resource::title_texture(resource)?;
+        let layout = layout.with_config(pipe_config()).unwrap_or(layout);
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         // Register the ticket while no mapping change is in progress so a
         // concurrent remap cannot miss it.
@@ -836,6 +844,70 @@ enum PreparedLand {
     Write { entry: Option<DiffEntry> },
 }
 
+const TILE_FAIL_LOG_CAP: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TileFailKey {
+    desc: victory_formats::texture::Desc,
+    mip: u32,
+    slice: u32,
+    error: victory_formats::texture::Error,
+}
+
+static TILE_FAIL_SEEN: Mutex<Vec<TileFailKey>> = Mutex::new(Vec::new());
+static TILE_FAIL_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+/// Logs full layout metadata once per distinct failing `(desc, mip, slice, error)`.
+fn log_tile_failure(
+    layout: &victory_formats::texture::Layout,
+    mip: u32,
+    slice: u32,
+    error: victory_formats::texture::Error,
+) -> bool {
+    let key = TileFailKey {
+        desc: layout.desc,
+        mip,
+        slice,
+        error,
+    };
+    let should_log = {
+        let mut seen = TILE_FAIL_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.contains(&key) {
+            false
+        } else if seen.len() < TILE_FAIL_LOG_CAP {
+            seen.push(key);
+            true
+        } else {
+            if !TILE_FAIL_OVERFLOW.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    cap = TILE_FAIL_LOG_CAP,
+                    "additional distinct texture readback tile failures suppressed"
+                );
+            }
+            false
+        }
+    };
+    if should_log {
+        let d = layout.desc;
+        tracing::warn!(
+            dimension = ?d.dimension,
+            width = d.width,
+            height = d.height,
+            depth = d.depth,
+            mips = d.mips,
+            element_bytes = d.element_bytes,
+            block = d.block,
+            samples = d.samples,
+            swizzle = d.swizzle.0,
+            mip,
+            slice,
+            ?error,
+            "a texture copied back could not be tiled"
+        );
+    }
+    should_log
+}
+
 fn prepare_land(
     ticket: &Ticket,
     layout: &victory_formats::texture::Layout,
@@ -866,8 +938,7 @@ fn prepare_land(
                 return PreparedLand::Abort;
             };
             if let Err(e) = layout.tile(&mut scratch.tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                log_tile_failure(layout, mip, slice, e);
                 return PreparedLand::Abort;
             }
         }
@@ -932,8 +1003,7 @@ fn prepare_land(
         }
         let linear = &mapped[g.src_offset..g.src_offset + g.src_len];
         if let Err(e) = layout.tile(&mut scratch.tiled, g.mip, g.slice, linear, g.pitch, g.depth_pitch) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip = g.mip, slice = g.slice, "a texture copied back could not be tiled"));
+            log_tile_failure(layout, g.mip, g.slice, e);
             return PreparedLand::Abort;
         }
     }
@@ -1379,15 +1449,8 @@ mod tests {
             return;
         };
 
-        // Enable D3D12 debug layer when available.
-        let mut debug: Option<ID3D12Debug> = None;
-        // SAFETY: optional debug interface probe before device creation.
-        if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok()
-            && let Some(d) = debug
-        {
-            // SAFETY: valid debug interface.
-            unsafe { d.EnableDebugLayer() };
-        }
+        // Never call `EnableDebugLayer()` mid-process here — doing so removes
+        // any `ID3D12Device` singleton already created by earlier tests in this binary.
 
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: creating a WARP test device.
@@ -1702,5 +1765,85 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|(k, _)| k.device_key != device_key);
         }
+    }
+
+    #[test]
+    fn xor_render_target_readback_lands_and_diffs_bit_exact() {
+        // 256x256 R32_FLOAT in SW_64KB_R_X (water height/RT layout that previously failed with Unsupported).
+        for (swizzle, mips, w, h, bpe, fmt) in [
+            (Swizzle::SW_64KB_R_X, 1u32, 256u32, 256u32, 4u32, DXGI_FORMAT_R32_FLOAT),
+            (Swizzle::SW_64KB_S_X, 7u32, 64u32, 64u32, 8u32, DXGI_FORMAT_R32G32_FLOAT),
+            (Swizzle::SW_4KB_S_X, 4u32, 64u32, 64u32, 8u32, DXGI_FORMAT_R32G32_FLOAT),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 1,
+                mips,
+                element_bytes: bpe,
+                block: 1,
+                samples: 1,
+                swizzle,
+            })
+            .unwrap();
+            let plan = synthetic_plan(&layout, fmt);
+            let size = layout.size as usize;
+            let base = 0x3000_0000usize + (swizzle.0 as usize) * 0x100_0000;
+            let owner = 7100 + swizzle.0 as usize;
+            let ticket = track(owner, base, base + size);
+
+            let mut mapped = vec![0u8; plan.total as usize];
+            for sub in 0..plan.footprints.len() {
+                fill_subresource(&plan, &mut mapped, sub, bpe as usize, (0x15 + sub * 9) as u8, 0xCC);
+            }
+            let initial = vec![0x33u8; size];
+            let mut title = initial.clone();
+
+            let r1 = run_land_in_memory(&ticket, &layout, &plan, &mapped, &mut title, true);
+            assert!(!r1.skipped);
+            assert_eq!(r1.retiled, plan.footprints.len());
+            assert_eq!(title, naive_tile_all(&layout, &plan, &mapped, &initial));
+
+            // Identical second frame diff-skips cleanly.
+            let r2 = run_land_in_memory(&ticket, &layout, &plan, &mapped, &mut title, true);
+            assert!(r2.skipped);
+            assert_eq!(r2.dirty_bytes, 0);
+
+            // Flip 1 byte in mip 0 -> 1 dirty byte written bit-exact.
+            let off = plan.footprints[0].Offset as usize + 17 * plan.footprints[0].Footprint.RowPitch as usize + 5 * bpe as usize;
+            mapped[off] ^= 0x40;
+            let r3 = run_land_in_memory(&ticket, &layout, &plan, &mapped, &mut title, true);
+            assert!(!r3.skipped);
+            assert_eq!(r3.retiled, 1);
+            assert_eq!(r3.dirty_bytes, 1);
+            assert_eq!(title, naive_tile_all(&layout, &plan, &mapped, &initial));
+
+            released(owner);
+        }
+    }
+
+    #[test]
+    fn tile_failure_logging_dedups_distinct_layouts() {
+        // SW_64KB_S with 4x MSAA is valid for Layout::new but unsupported for CPU tiling.
+        let unsupported = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 32,
+            height: 32,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 4,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let err = victory_formats::texture::Error::Unsupported;
+        assert!(log_tile_failure(&unsupported, 0, 0, err));
+        // Exact repeat is deduped.
+        assert!(!log_tile_failure(&unsupported, 0, 0, err));
+        // Distinct mip or slice logs once.
+        assert!(log_tile_failure(&unsupported, 0, 1, err));
+        assert!(!log_tile_failure(&unsupported, 0, 1, err));
     }
 }

@@ -168,13 +168,30 @@ pub(crate) fn critical_commit() -> bool {
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
 }
 
+/// Backlog slot threshold above which catch-up bursts may exceed the 64 MiB/f
+/// soft pressure cap (up to 256 MiB/f) while commit headroom is not critical.
+pub(crate) const PREFETCH_BURST_SLOTS: usize = 512;
+const PREFETCH_BURST_BYTES: u64 = 256 << 20;
+
 /// A soft per-frame admission limit. A single texture can cross it. The
 /// queue retains unserved slots so they can be retried on later frames.
-pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited: bool, staging: u64) -> u64 {
+pub(crate) fn prefetch_limit(
+    bytes: u64,
+    pressure: bool,
+    critical: bool,
+    limited: bool,
+    staging: u64,
+    on_time: usize,
+) -> u64 {
     if critical {
         bytes.min(16 << 20)
     } else if pressure || (limited && staging >= GIB) {
-        bytes.min(64 << 20)
+        let cap = if on_time >= PREFETCH_BURST_SLOTS {
+            PREFETCH_BURST_BYTES
+        } else {
+            64 << 20
+        };
+        bytes.min(cap)
     } else {
         bytes
     }
@@ -438,14 +455,21 @@ mod tests {
 
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
-        assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
-        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
-        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, 0), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1, 0), 512 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB, 0), 512 << 20);
+        assert_eq!(prefetch_limit(0, true, true, false, 0, 0), 0);
+        assert_eq!(prefetch_limit(8 << 20, true, true, false, 0, 0), 8 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, 0), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0, 0), 16 << 20);
+        assert_eq!(prefetch_limit(192 << 20, false, false, false, 0, 0), 192 << 20);
+        // Catch-up burst when >= 512 slots are due and commit headroom is not critical.
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, PREFETCH_BURST_SLOTS - 1), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, PREFETCH_BURST_SLOTS), 256 << 20);
+        assert_eq!(prefetch_limit(192 << 20, true, false, true, GIB, PREFETCH_BURST_SLOTS), 192 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, 1024), 256 << 20);
+        // Critical commit still enforces the 16 MiB/f emergency cap regardless of backlog.
+        assert_eq!(prefetch_limit(512 << 20, true, true, true, GIB, 2048), 16 << 20);
     }
 
     #[test]

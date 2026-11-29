@@ -36,8 +36,8 @@ thread_local! {
     /// The regions Windows last said are committed and writable (start, end), newest first,
     /// and the answers they gave since they were emptied.
     static WRITABLE: Cell<([(usize, usize); 4], u32)> = const { Cell::new(([(0, 0); 4], 0)) };
-    /// Faulting addresses and the code bytes found readable there, newest first.
-    static CODE: Cell<[(usize, usize); 8]> = const { Cell::new([(0, 0); 8]) };
+    /// Faulting addresses, readable code byte count, and cache answer counter.
+    static CODE: Cell<([(usize, usize); 8], u32)> = const { Cell::new(([(0, 0); 8], 0)) };
 }
 
 /// Instructions emulated, the times Windows was asked about memory for them, and the bytes
@@ -185,11 +185,15 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+    if at < 0x10000 || (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
     let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-    let word = (at & !15) as *mut u128;
+    let word_addr = at & !15;
+    if !is_readable(word_addr, 16) {
+        return false;
+    }
+    let word = word_addr as *mut u128;
     let here = (at & 15)..(at & 15) + N;
     let mut old = 0u32;
     // SAFETY: the aligned 16 bytes around the instruction lie in one page of mapped code, made
@@ -299,14 +303,43 @@ mod sites {
     }
 }
 
-fn readable(va: usize, bytes: usize) -> bool {
+/// Checks via `VirtualQuery` that every byte of `[va, va + bytes)` lies in
+/// committed, readable (non-`PAGE_NOACCESS`, non-`PAGE_GUARD`) memory.
+/// Rejects null/low-page addresses (`< 0x10000`) and address overflow.
+pub(crate) fn is_readable(va: usize, bytes: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-    // SAFETY: plain data filled in by the query.
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
-    ASKED.fetch_add(1, Relaxed);
-    found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
+    if bytes == 0 {
+        return true;
+    }
+    if va < 0x10000 {
+        return false;
+    }
+    let Some(end) = va.checked_add(bytes) else {
+        return false;
+    };
+    let mut cur = va;
+    while cur < end {
+        // SAFETY: plain data filled in by the query.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let found = unsafe { VirtualQuery(cur as *const _, &mut m, size_of_val(&m)) } != 0;
+        ASKED.fetch_add(1, Relaxed);
+        if !found || m.State != MEM_COMMIT || m.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || m.RegionSize == 0 {
+            return false;
+        }
+        let Some(region_end) = (m.BaseAddress as usize).checked_add(m.RegionSize) else {
+            return false;
+        };
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
+}
+
+fn readable(va: usize, bytes: usize) -> bool {
+    is_readable(va, bytes)
 }
 
 fn writable(va: usize, bytes: usize) -> bool {
@@ -358,20 +391,34 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
 /// `ctx` is the faulting thread's context, from the exception being dispatched.
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip as usize;
-    // The same few instructions fault again and again: their bytes are asked about once.
-    let known = if remembers() { CODE.with(Cell::get) } else { [(0, 0); 8] };
+    if rip < 0x10000 {
+        return 0;
+    }
+    // The same few instructions fault again and again: their bytes are asked about once,
+    // periodically expired after `ANSWERS` hits so unmapped/reprotected pages are re-checked.
+    let remember = remembers();
+    let (known, answers) = if remember { CODE.with(Cell::get) } else { ([(0, 0); 8], 0) };
     let n = match known.iter().find(|&&(at, n)| at == rip && n > 0) {
-        Some(&(_, n)) => n,
+        Some(&(_, n)) => {
+            if remember {
+                let next = if answers >= ANSWERS { ([(0, 0); 8], 0) } else { (known, answers + 1) };
+                CODE.with(|c| c.set(next));
+            }
+            n
+        }
         None => {
             if !readable(rip, 1) {
                 return 0;
             }
             let n = (1..=16).rev().find(|&n| readable(rip, n)).unwrap_or(0);
-            if remembers() {
+            if n == 0 {
+                return 0;
+            }
+            if remember {
                 let mut known = known;
                 known.rotate_right(1);
                 known[0] = (rip, n);
-                CODE.with(|c| c.set(known));
+                CODE.with(|c| c.set((known, answers)));
             }
             n
         }
@@ -396,14 +443,19 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
             // nothing to write back on the PC: patched to NOPs, no exception next time
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
             use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
             let mut old = 0u32;
             let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the instruction's own bytes, made writable for the patch and restored.
-            unsafe {
-                if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
+            if is_readable(rip, len) {
+                // SAFETY: the instruction's own committed bytes, made writable for the patch and restored.
+                unsafe {
+                    if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                        std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
+                        VirtualProtect(rip as *const _, len, old, &mut old);
+                        FlushInstructionCache(GetCurrentProcess(), rip as *const _, len);
+                    }
                 }
             }
         }
@@ -649,5 +701,32 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    #[test]
+    fn unreadable_rip_never_faults_in_emulate_or_patch() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
+        };
+        assert!(!is_readable(0, 1));
+        assert!(!is_readable(0x1000, 1));
+        assert!(!is_readable(usize::MAX - 4, 16));
+        // SAFETY: fresh reserved/noaccess pages owned by this test.
+        unsafe {
+            let reserved = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(reserved, 0);
+            let noaccess = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(noaccess, 0);
+            assert!(!is_readable(reserved, 16));
+            assert!(!is_readable(noaccess, 16));
+            for bad_rip in [0usize, 0x100, usize::MAX - 2, reserved, noaccess] {
+                let mut ctx: CONTEXT = std::mem::zeroed();
+                ctx.Rip = bad_rip as u64;
+                assert_eq!(emulate(&mut ctx), 0, "unreadable rip {bad_rip:#x} must decline cleanly");
+                assert!(!patch(bad_rip, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]));
+            }
+            VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
+            VirtualFree(noaccess as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

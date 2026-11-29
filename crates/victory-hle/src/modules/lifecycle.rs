@@ -96,6 +96,58 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 /// The window procedure a title window had before ours.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+/// Minimum window dimensions treated as a title render window for borderless
+/// fullscreen (skips tiny hidden/message/test helper windows).
+const MIN_BORDERLESS_WIDTH: i32 = 320;
+const MIN_BORDERLESS_HEIGHT: i32 = 200;
+
+/// Border/caption styles stripped when switching a top-level window to
+/// borderless fullscreen (`WS_POPUP | WS_VISIBLE`).
+const BORDERLESS_STRIP_STYLE: u32 = wm::WS_OVERLAPPEDWINDOW | wm::WS_BORDER | wm::WS_DLGFRAME;
+
+/// Extended frame/topmost styles stripped for borderless fullscreen so
+/// Windows 11 Independent Flip engages and Alt+Tab remains responsive.
+const BORDERLESS_STRIP_EX_STYLE: u32 = wm::WS_EX_DLGMODALFRAME
+    | wm::WS_EX_CLIENTEDGE
+    | wm::WS_EX_STATICEDGE
+    | wm::WS_EX_WINDOWEDGE
+    | wm::WS_EX_TOPMOST;
+
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dw_flags: u32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MonitorFromWindow(hwnd: HWND, dw_flags: u32) -> isize;
+    fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BorderlessMode {
+    Disabled,
+    Forced,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowPlacement {
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    borderless: bool,
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -110,11 +162,12 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let p = place_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (with borderless/fit applied).
     let hwnd = unsafe {
         wm::CreateWindowExW(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            p.ex_style, class, name, p.style, p.x, p.y, p.width, p.height, parent, menu, instance,
+            param,
         )
     };
     hook(hwnd);
@@ -136,38 +189,227 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let p = place_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (with borderless/fit applied).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            p.ex_style, class, name, p.style, p.x, p.y, p.width, p.height, parent, menu, instance,
+            param,
         )
     };
     hook(hwnd);
     hwnd
 }
 
+fn parse_borderless(value: Option<&str>) -> BorderlessMode {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => {
+            BorderlessMode::Disabled
+        }
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => {
+            BorderlessMode::Forced
+        }
+        _ => BorderlessMode::Auto,
+    }
+}
+
+fn borderless_mode() -> BorderlessMode {
+    static MODE: std::sync::OnceLock<BorderlessMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let val = std::env::var("VICTORY_BORDERLESS").ok();
+        parse_borderless(val.as_deref())
+    })
+}
+
+fn fsr_1440p_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FSR_1440P")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
+}
+
+fn query_monitor_rects(hwnd: HWND) -> Option<(RECT, RECT)> {
+    let flags = if hwnd.is_null() {
+        MONITOR_DEFAULTTOPRIMARY
+    } else {
+        MONITOR_DEFAULTTONEAREST
+    };
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+        rc_monitor: RECT::default(),
+        rc_work: RECT::default(),
+        dw_flags: 0,
+    };
+    // SAFETY: `MonitorFromWindow` accepts NULL with `MONITOR_DEFAULTTOPRIMARY`;
+    // `info.cb_size` is initialized to the exact struct size.
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, flags);
+        if hmon != 0 && GetMonitorInfoW(hmon, &mut info) != 0 {
+            return Some((info.rc_monitor, info.rc_work));
+        }
+    }
+    let mut work = RECT::default();
+    // SAFETY: fallback to the primary monitor's work area.
+    let known =
+        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) };
+    (known != 0).then_some((work, work))
+}
+
+fn should_use_borderless(
+    width: i32,
+    height: i32,
+    monitor: &RECT,
+    limit: Option<(i32, i32)>,
+    mode: BorderlessMode,
+    fsr_1440p: bool,
+) -> bool {
+    if mode == BorderlessMode::Disabled {
+        return false;
+    }
+    let mon_w = monitor.right - monitor.left;
+    let mon_h = monitor.bottom - monitor.top;
+    if width < MIN_BORDERLESS_WIDTH || height < MIN_BORDERLESS_HEIGHT || mon_w <= 0 || mon_h <= 0 {
+        return false;
+    }
+    match mode {
+        BorderlessMode::Disabled => false,
+        BorderlessMode::Forced => true,
+        BorderlessMode::Auto => {
+            let (desired_w, desired_h) = match limit {
+                Some((lw, lh)) => (width.min(lw), height.min(lh)),
+                None => (width, height),
+            };
+            let fills_monitor = desired_w >= mon_w && desired_h >= mon_h;
+            let fsr_unrestricted =
+                fsr_1440p && limit.is_none_or(|(lw, lh)| lw >= mon_w && lh >= mon_h);
+            fills_monitor || fsr_unrestricted
+        }
+    }
+}
+
+fn resolve_window_placement(
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    monitor: &RECT,
+    work_area: &RECT,
+    limit: Option<(i32, i32)>,
+    mode: BorderlessMode,
+    fsr_1440p: bool,
+) -> WindowPlacement {
+    if should_use_borderless(width, height, monitor, limit, mode, fsr_1440p) {
+        let mon_w = monitor.right - monitor.left;
+        let mon_h = monitor.bottom - monitor.top;
+        return WindowPlacement {
+            ex_style: ex_style & !BORDERLESS_STRIP_EX_STYLE,
+            style: (style & !BORDERLESS_STRIP_STYLE) | wm::WS_POPUP | wm::WS_VISIBLE,
+            x: monitor.left,
+            y: monitor.top,
+            width: mon_w,
+            height: mon_h,
+            borderless: true,
+        };
+    }
+    let fitted = fit_with_limit(work_area, width, height, limit);
+    if fitted == (width, height) {
+        return WindowPlacement {
+            ex_style,
+            style,
+            x,
+            y,
+            width,
+            height,
+            borderless: false,
+        };
+    }
+    let (w, h) = fitted;
+    let left = work_area.left + (work_area.right - work_area.left - w) / 2;
+    let top = work_area.top + (work_area.bottom - work_area.top - h) / 2;
+    WindowPlacement {
+        ex_style,
+        style,
+        x: left,
+        y: top,
+        width: w,
+        height: h,
+        borderless: false,
+    }
+}
+
 /// A console title sizes its window to its render target (
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
-/// A top-level window larger than the work area is shrunk to fit, keeping
-/// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
-/// limit without changing the title's render targets.
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
-    let mut area = RECT::default();
-    // SAFETY: `area` receives the primary monitor's work area.
-    let known =
-        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let limit = window_limit();
-    let fitted = fit_with_limit(&area, width, height, limit);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
-        return (x, y, width, height);
+/// When borderless is active (`VICTORY_BORDERLESS=1`, or by default when
+/// desired dimensions fill the native monitor / `VICTORY_FSR_1440P=1`), a
+/// top-level window is promoted to `WS_POPUP | WS_VISIBLE` covering the full
+/// monitor rect so Windows 11 Independent Flip, VRR and tearing engage.
+/// Otherwise (`VICTORY_BORDERLESS=0` or smaller `VICTORY_WINDOW_MAX`), an
+/// oversized window is shrunk to fit the work area, keeping its proportions,
+/// and centred.
+fn place_window(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> WindowPlacement {
+    if !parent.is_null() {
+        return WindowPlacement {
+            ex_style,
+            style,
+            x,
+            y,
+            width,
+            height,
+            borderless: false,
+        };
     }
-    tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
-    let (w, h) = fitted;
-    let left = area.left + (area.right - area.left - w) / 2;
-    let top = area.top + (area.bottom - area.top - h) / 2;
-    (left, top, w, h)
+    let Some((monitor, work_area)) = query_monitor_rects(std::ptr::null_mut()) else {
+        return WindowPlacement {
+            ex_style,
+            style,
+            x,
+            y,
+            width,
+            height,
+            borderless: false,
+        };
+    };
+    let limit = window_limit();
+    let mode = borderless_mode();
+    let fsr = fsr_1440p_enabled();
+    let placed = resolve_window_placement(
+        ex_style, style, x, y, width, height, &monitor, &work_area, limit, mode, fsr,
+    );
+    if placed.borderless {
+        tracing::info!(
+            width,
+            height,
+            to = ?(placed.width, placed.height),
+            origin = ?(placed.x, placed.y),
+            ?mode,
+            fsr_1440p = fsr,
+            ?limit,
+            "title window promoted to borderless fullscreen"
+        );
+    } else if (placed.width, placed.height) != (width, height) {
+        tracing::info!(
+            width,
+            height,
+            to = ?(placed.width, placed.height),
+            ?limit,
+            "title window fitted to the screen"
+        );
+    }
+    placed
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
@@ -377,9 +619,13 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Compiled host pipelines kept for the next run.
+    // Finish any pending async PNG captures and save compiled host pipelines
+    // before terminating the process.
     #[cfg(windows)]
-    victory_gpu::pipeline::save_pipeline_cache();
+    {
+        victory_gpu::present::drain_captures();
+        victory_gpu::pipeline::save_pipeline_cache();
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -618,5 +864,168 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn borderless_env_parsing() {
+        assert_eq!(parse_borderless(None), BorderlessMode::Auto);
+        assert_eq!(parse_borderless(Some("")), BorderlessMode::Auto);
+        assert_eq!(parse_borderless(Some("auto")), BorderlessMode::Auto);
+        assert_eq!(parse_borderless(Some("1")), BorderlessMode::Forced);
+        assert_eq!(parse_borderless(Some(" true ")), BorderlessMode::Forced);
+        assert_eq!(parse_borderless(Some("ON")), BorderlessMode::Forced);
+        assert_eq!(parse_borderless(Some("0")), BorderlessMode::Disabled);
+        assert_eq!(parse_borderless(Some(" false ")), BorderlessMode::Disabled);
+        assert_eq!(parse_borderless(Some("off")), BorderlessMode::Disabled);
+    }
+
+    #[test]
+    fn borderless_placement_covers_full_monitor_and_strips_frame_styles() {
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1400,
+        };
+        let bordered_style = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+        let ex_with_edges = wm::WS_EX_WINDOWEDGE | wm::WS_EX_TOPMOST;
+
+        // Auto mode with 4K Series X render window on 2560x1440 monitor -> borderless full monitor, NOT 2488x1400.
+        let p = resolve_window_placement(
+            ex_with_edges,
+            bordered_style,
+            100,
+            100,
+            3840,
+            2160,
+            &monitor,
+            &work,
+            None,
+            BorderlessMode::Auto,
+            false,
+        );
+        assert!(p.borderless);
+        assert_eq!((p.x, p.y, p.width, p.height), (0, 0, 2560, 1440));
+        assert_ne!(p.style & wm::WS_POPUP, 0);
+        assert_ne!(p.style & wm::WS_VISIBLE, 0);
+        assert_eq!(p.style & wm::WS_OVERLAPPEDWINDOW, 0);
+        assert_eq!(p.ex_style & wm::WS_EX_TOPMOST, 0);
+        assert_eq!(p.ex_style & wm::WS_EX_WINDOWEDGE, 0);
+
+        // Auto mode with explicit native 2560x1440 limit -> borderless full monitor.
+        let p_native = resolve_window_placement(
+            0,
+            bordered_style,
+            0,
+            0,
+            3840,
+            2160,
+            &monitor,
+            &work,
+            Some((2560, 1440)),
+            BorderlessMode::Auto,
+            false,
+        );
+        assert!(p_native.borderless);
+        assert_eq!((p_native.width, p_native.height), (2560, 1440));
+
+        // Auto mode with VICTORY_FSR_1440P=1 even when title asks for 1920x1080 -> borderless.
+        let p_fsr = resolve_window_placement(
+            0,
+            bordered_style,
+            0,
+            0,
+            1920,
+            1080,
+            &monitor,
+            &work,
+            None,
+            BorderlessMode::Auto,
+            true,
+        );
+        assert!(p_fsr.borderless);
+        assert_eq!((p_fsr.width, p_fsr.height), (2560, 1440));
+
+        // Auto mode with smaller VICTORY_WINDOW_MAX=1920x1080 -> stays bordered 1920x1080 centered.
+        let p_windowed = resolve_window_placement(
+            0,
+            bordered_style,
+            0,
+            0,
+            3840,
+            2160,
+            &monitor,
+            &work,
+            Some((1920, 1080)),
+            BorderlessMode::Auto,
+            false,
+        );
+        assert!(!p_windowed.borderless);
+        assert_eq!((p_windowed.width, p_windowed.height), (1920, 1080));
+        assert_eq!(p_windowed.style, bordered_style);
+
+        // VICTORY_BORDERLESS=0 preserves bordered 2488x1400 work-area fit.
+        let p_off = resolve_window_placement(
+            0,
+            bordered_style,
+            0,
+            0,
+            3840,
+            2160,
+            &monitor,
+            &work,
+            None,
+            BorderlessMode::Disabled,
+            true,
+        );
+        assert!(!p_off.borderless);
+        assert_eq!((p_off.width, p_off.height), (2488, 1400));
+        assert_eq!(p_off.style, bordered_style);
+
+        // VICTORY_BORDERLESS=1 forces borderless on secondary monitor offset too.
+        let mon2 = RECT {
+            left: 2560,
+            top: 100,
+            right: 5120,
+            bottom: 1540,
+        };
+        let p_forced = resolve_window_placement(
+            0,
+            bordered_style,
+            0,
+            0,
+            1280,
+            720,
+            &mon2,
+            &mon2,
+            None,
+            BorderlessMode::Forced,
+            false,
+        );
+        assert!(p_forced.borderless);
+        assert_eq!((p_forced.x, p_forced.y, p_forced.width, p_forced.height), (2560, 100, 2560, 1440));
+
+        // Tiny helper/test windows (10x10) are never promoted to borderless fullscreen.
+        let p_tiny = resolve_window_placement(
+            0,
+            0,
+            0,
+            0,
+            10,
+            10,
+            &monitor,
+            &work,
+            None,
+            BorderlessMode::Forced,
+            true,
+        );
+        assert!(!p_tiny.borderless);
+        assert_eq!((p_tiny.width, p_tiny.height), (10, 10));
     }
 }

@@ -65,11 +65,24 @@ use crate::host::host;
 /// The card's tile: 64 KiB.
 const TILE: u64 = 64 << 10;
 
-/// Tiles in one heap of the pool (16 MiB). The largest standard level given is
-/// a 4096x4096 BC7/BC3/BC5/BC6H or 2048x2048 RGBA8 mip: 256 tiles.
+/// Small-tier heap capacity (4 MiB): serves `1..=64`-tile mip levels and packed mip tails
+/// so tiny tails never fragment and pin 16 MiB top-mip heaps alive during scene cuts.
+const SMALL_HEAP_TILES: u32 = 64;
+
+/// Large-tier heap capacity (16 MiB): serves `65..=256`-tile top mips (e.g. 4096x4096 BC7/BC5
+/// or 2048x2048 RGBA8).
 const HEAP_TILES: u32 = 256;
 
-/// At most one completely empty spare heap is retained to avoid create/destroy churn.
+/// Heap capacity tier (in 64 KiB tiles) for an allocation of `count` tiles.
+const fn heap_tier_tiles(count: u32) -> u32 {
+    if count <= SMALL_HEAP_TILES {
+        SMALL_HEAP_TILES
+    } else {
+        HEAP_TILES
+    }
+}
+
+/// At most one completely empty spare heap per size tier is retained to avoid create/destroy churn.
 const MAX_SPARE_HEAPS: usize = 1;
 
 /// Stack buffer size for `UpdateTileMappings` ranges/regions on the common path.
@@ -116,6 +129,11 @@ const DEMOTE_IDLE_MODERATE_FRAMES: u64 = DEMOTE_IDLE_MIN_FRAMES;
 /// Idle grace period for severe pressure (2 seconds + 180 frames).
 const DEMOTE_IDLE_SEVERE_MS: u64 = 2_000;
 const DEMOTE_IDLE_SEVERE_FRAMES: u64 = DEMOTE_IDLE_MIN_FRAMES;
+/// Minimum texture width and height for Tier-2 tiled residency (`>= 1024x1024`).
+pub(crate) const TILED_MIN_DIM: u32 = 1024;
+/// Default minimum footprint for Tier-2 tiled residency (`2 MiB`).
+const DEFAULT_FLOOR_BYTES: u64 = 2 << 20;
+
 /// Minimum resident mip dimension preserved by idle demotion (keeps >= 256x256 + mip tail).
 const DEMOTE_KEEP_MIN_DIM: u32 = 256;
 /// Submissions / frames required after descriptor rewrite (`levels_changed`)
@@ -135,15 +153,24 @@ pub(crate) fn unified_mip_bound(wanted: u32, first_viewed: u32, demote_floor: u3
 }
 
 fn parse_reclaim(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
+    value.is_some_and(|v| v.trim() == "1")
 }
 
-/// Whether unheld, non-card-written levels are unmapped and their tiles
-/// reclaimed once in-flight GPU work finishes (`VICTORY_TILES_RECLAIM`,
-/// enabled by default; set to `0` to opt out).
+/// Whether unheld, non-card-written levels are unmapped synchronously on upload
+/// (`VICTORY_TILES_RECLAIM=1` opts in; default OFF per ST-2 so live bindless
+/// descriptors referencing lower mips can never read NULL/black tiles).
 pub(crate) fn reclaim_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_reclaim(std::env::var("VICTORY_TILES_RECLAIM").ok().as_deref()))
+}
+
+/// ST-2 guard: tile demotion (`UpdateTileMappings(NULL)` below `target_shown`)
+/// is permitted ONLY when zero live bindless/table descriptors hold a COM
+/// reference (`host_refs <= 1`) OR every descriptor ever bound for this texture
+/// already clamps `min_lod >= target_shown`.
+#[inline]
+pub(crate) fn can_safely_demote(host_refs: u32, min_descriptor_lod: u32, target_shown: u32) -> bool {
+    host_refs <= 1 || min_descriptor_lod >= target_shown
 }
 
 fn parse_demote_wanted(value: Option<&str>) -> bool {
@@ -304,14 +331,12 @@ fn small_when_full_mb() -> u64 {
 const SMALL_TILES: u32 = 16;
 
 fn parse_wanted(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    value.is_none_or(|v| v.trim() != "0")
 }
 
-/// Whether textures are made this way: `VICTORY_LEVELS_ON_DEMAND=1` (opt-in;
-/// default OFF because `VICTORY_HELD_LEVELS` alone saves ~900 MB more VRAM
-/// without `UpdateTileMappings` overhead or unmapped-tile black patches), and a
-/// card that reads zeros from, and drops writes to, levels without memory
-/// (tiled resources tier 2).
+/// Whether large static BCn textures (`>= 2 MiB`, `>= 1024x1024`) allocate mips
+/// on demand via Tier-2 `CreateReservedResource` (`VICTORY_LEVELS_ON_DEMAND`,
+/// default ON; set `=0` to opt out) on a card supporting Tiled Resources Tier 2.
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -347,11 +372,11 @@ pub(crate) fn wanted() -> bool {
 fn parse_floor(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(512 << 10, |kb| kb.max(64).saturating_mul(1024))
+        .map_or(DEFAULT_FLOOR_BYTES, |kb| kb.max(64).saturating_mul(1024))
 }
 
-/// The bytes from which a texture is made this way: 512 KiB (`ARCH-01`
-/// 256-512 KiB Tier-2 threshold), or `VICTORY_LEVELS_MIN_KB` (min 64 KiB).
+/// The bytes from which a large static BCn texture uses Tier-2 mip-on-demand
+/// residency: 2 MiB by default, or `VICTORY_LEVELS_MIN_KB` (min 64 KiB).
 pub(crate) fn floor() -> u64 {
     static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| parse_floor(std::env::var("VICTORY_LEVELS_MIN_KB").ok().as_deref()))
@@ -369,6 +394,8 @@ struct Heap {
     heap: ID3D12Heap,
     free: VecDeque<(u32, u32)>,
     free_count: u32,
+    /// Total 64 KiB tile capacity of this heap (`SMALL_HEAP_TILES` = 4 MiB or `HEAP_TILES` = 16 MiB).
+    total_tiles: u32,
     /// Submission fence when tiles were last allocated from this heap, so
     /// eager empty-heap destruction never frees a heap still referenced in flight.
     last_alloc_fence: u64,
@@ -429,38 +456,61 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
-/// Selects the best pool heap for `count` tiles: prefers already-occupied
-/// (non-empty) heaps with highest occupancy (tightest fit: smallest
+/// Selects the best pool heap for `count` tiles within its matching size tier
+/// (`SMALL_HEAP_TILES` for `<= 64`, `HEAP_TILES` for `65..=256`): prefers
+/// already-occupied heaps with highest occupancy (tightest fit: smallest
 /// `free_count >= count`), breaking ties by lowest heap index so upper heaps
 /// drain naturally and are eagerly destroyed. Empty spare heaps are chosen last.
-fn select_pool_heap(free_counts: impl Iterator<Item = (usize, u32)>, count: u32) -> Option<usize> {
-    free_counts
-        .filter(|&(_, free)| free >= count)
-        .min_by_key(|&(index, free)| (free == HEAP_TILES, free, index))
-        .map(|(index, _)| index)
+fn select_pool_heap(
+    heaps: impl Iterator<Item = (usize, u32, u32)>,
+    count: u32,
+) -> Option<usize> {
+    let tier = heap_tier_tiles(count);
+    heaps
+        .filter(|&(_, free, total)| total == tier && free >= count)
+        .min_by_key(|&(index, free, total)| (free == total, free, index))
+        .map(|(index, _, _)| index)
 }
 
 /// Drains excess completely empty heaps whose last allocation fence has
-/// completed, keeping at most [`MAX_SPARE_HEAPS`] warm spare heap. Destroys
-/// highest-index empty heaps first and trims trailing empty slots.
+/// completed, keeping at most [`MAX_SPARE_HEAPS`] warm spare per size tier.
+/// Destroys highest-index empty heaps first and trims trailing empty slots.
 fn drain_empty_heaps(pool: &mut Vec<Option<Heap>>, finished_fence: u64, dropped: &mut Vec<ID3D12Heap>) {
-    let mut empty_count = pool
+    let mut small_empty = pool
         .iter()
-        .filter(|h| h.as_ref().is_some_and(|h| h.free_count == HEAP_TILES))
+        .filter(|h| {
+            h.as_ref()
+                .is_some_and(|h| h.total_tiles == SMALL_HEAP_TILES && h.free_count == h.total_tiles)
+        })
         .count();
-    if empty_count <= MAX_SPARE_HEAPS {
+    let mut large_empty = pool
+        .iter()
+        .filter(|h| {
+            h.as_ref()
+                .is_some_and(|h| h.total_tiles != SMALL_HEAP_TILES && h.free_count == h.total_tiles)
+        })
+        .count();
+    if small_empty <= MAX_SPARE_HEAPS && large_empty <= MAX_SPARE_HEAPS {
         return;
     }
     for index in (0..pool.len()).rev() {
-        if empty_count <= MAX_SPARE_HEAPS {
+        if small_empty <= MAX_SPARE_HEAPS && large_empty <= MAX_SPARE_HEAPS {
             break;
         }
-        let ready = pool[index]
-            .as_ref()
-            .is_some_and(|h| h.free_count == HEAP_TILES && finished_fence >= h.last_alloc_fence);
-        if ready && let Some(removed) = pool[index].take() {
-            empty_count -= 1;
-            STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+        let Some(h) = pool[index].as_ref() else {
+            continue;
+        };
+        if h.free_count != h.total_tiles || finished_fence < h.last_alloc_fence {
+            continue;
+        }
+        let is_small = h.total_tiles == SMALL_HEAP_TILES;
+        let tier_count = if is_small { &mut small_empty } else { &mut large_empty };
+        if *tier_count <= MAX_SPARE_HEAPS {
+            continue;
+        }
+        if let Some(removed) = pool[index].take() {
+            *tier_count -= 1;
+            STATS[3].fetch_sub(u64::from(removed.total_tiles) * TILE, Ordering::Relaxed);
             STATS[8].fetch_add(1, Ordering::Relaxed);
             dropped.push(removed.heap);
         }
@@ -473,11 +523,11 @@ fn drain_empty_heaps(pool: &mut Vec<Option<Heap>>, finished_fence: u64, dropped:
 /// Bytes currently held by completely empty spare heaps in [`POOL`].
 fn empty_tile_heap_bytes() -> u64 {
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let empty = pool
-        .iter()
-        .filter(|h| h.as_ref().is_some_and(|h| h.free_count == HEAP_TILES))
-        .count() as u64;
-    empty * u64::from(HEAP_TILES) * TILE
+    pool.iter()
+        .filter_map(Option::as_ref)
+        .filter(|h| h.free_count == h.total_tiles)
+        .map(|h| u64::from(h.total_tiles) * TILE)
+        .sum()
 }
 
 /// Destroys any excess completely empty tile heaps whose GPU fence has completed.
@@ -492,20 +542,21 @@ pub(crate) fn reclaim_empty_heaps() {
 }
 
 /// `count` tiles of one heap, in as many runs as it takes, preferring
-/// higher-occupancy / lower-index heaps so upper heaps empty and get destroyed:
-/// the heap, its place in the pool and the runs (first tile, tiles). A new
-/// 16 MiB heap is made outside `POOL`'s lock when no heap has that many free.
+/// higher-occupancy / lower-index heaps within the matching size tier so upper
+/// heaps empty and get destroyed. A new 4 MiB (`<= 64` tiles) or 16 MiB
+/// (`65..=256` tiles) heap is made outside `POOL`'s lock when none fits.
 fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
+    let tier_tiles = heap_tier_tiles(count);
     let started = crate::host::submissions().0;
     {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         let chosen = select_pool_heap(
             pool.iter()
                 .enumerate()
-                .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_count))),
+                .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_count, h.total_tiles))),
             count,
         );
         if let Some(index) = chosen {
@@ -515,9 +566,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             return Some((h.heap.clone(), index, runs));
         }
     }
-    // Create the 16 MiB heap without holding POOL.lock().
+    // Create the tiered heap (4 MiB or 16 MiB) without holding POOL.lock().
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: u64::from(HEAP_TILES) * TILE,
+        SizeInBytes: u64::from(tier_tiles) * TILE,
         Properties: D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -539,7 +590,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         let existing = select_pool_heap(
             pool.iter()
                 .enumerate()
-                .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_count))),
+                .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_count, h.total_tiles))),
             count,
         );
         let index = if let Some(existing) = existing {
@@ -547,14 +598,15 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             existing
         } else {
             let mut free = VecDeque::with_capacity(8);
-            free.push_back((0, HEAP_TILES));
+            free.push_back((0, tier_tiles));
             let fresh = Heap {
                 heap: made,
                 free,
-                free_count: HEAP_TILES,
+                free_count: tier_tiles,
+                total_tiles: tier_tiles,
                 last_alloc_fence: 0,
             };
-            STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            STATS[3].fetch_add(u64::from(tier_tiles) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -742,6 +794,10 @@ pub(crate) struct Tiled {
     last_used: AtomicU64,
     /// Minimum mip level allowed while demoted under VRAM pressure (`0` = full res).
     demote_floor: AtomicU32,
+    /// Lowest mip level ever requested by any descriptor/upload for this texture
+    /// (`u32::MAX` = none recorded yet), guarding ST-2 against demoting a mip a
+    /// live bindless slot may still sample.
+    min_descriptor_lod: AtomicU32,
     /// Phase-1 -> Phase-2 fence-gated top-mip unmapping state.
     pending_demotion: Mutex<Option<PendingDemotion>>,
 }
@@ -821,6 +877,7 @@ impl Tiled {
             claimed: AtomicU32::new(0),
             last_used: AtomicU64::new(crate::host::moment()),
             demote_floor: AtomicU32::new(0),
+            min_descriptor_lod: AtomicU32::new(u32::MAX),
             pending_demotion: Mutex::new(None),
         })
     }
@@ -1383,6 +1440,17 @@ impl Tiled {
         self.demote_floor.load(Ordering::Acquire)
     }
 
+    /// Records the lowest mip level requested by a view/upload so ST-2 demotion
+    /// checks never unmap a mip a live bindless slot may reference.
+    pub(crate) fn note_descriptor_lod(&self, first: u32) {
+        self.min_descriptor_lod.fetch_min(first, Ordering::AcqRel);
+    }
+
+    /// Lowest mip level requested by any descriptor/upload (`u32::MAX` if none).
+    pub(crate) fn min_descriptor_lod(&self) -> u32 {
+        self.min_descriptor_lod.load(Ordering::Acquire)
+    }
+
     /// Phase 1 of fence-gated top-mip demotion: clamps `first_shown()` to
     /// `target_shown` FIRST so the caller rewrites live GPU SRV descriptors
     /// (`MostDetailedMip = new_shown`) and records `(fence_gate, frame_gate)`.
@@ -1766,6 +1834,13 @@ pub(crate) fn sweep_demotions() {
                 ) else {
                     continue;
                 };
+                if !can_safely_demote(
+                    crate::host::references(&copy.texture),
+                    tiled.min_descriptor_lod(),
+                    target,
+                ) {
+                    continue;
+                }
                 if tiled.begin_demotion(target, fence_gate, frame_gate) {
                     // Rewrite live SRV descriptors to `MostDetailedMip = target`
                     // BEFORE Phase 2 unmaps tiles after `fence_gate` completes.
@@ -2690,9 +2765,13 @@ void look() {
     fn clear_pool_for_test() {
         let drained: Vec<Option<Heap>> = {
             let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-            let live = pool.iter().flatten().count() as u64;
-            if live > 0 {
-                STATS[3].fetch_sub(live * u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            let bytes: u64 = pool
+                .iter()
+                .flatten()
+                .map(|h| u64::from(h.total_tiles) * TILE)
+                .sum();
+            if bytes > 0 {
+                STATS[3].fetch_sub(bytes, Ordering::Relaxed);
             }
             std::mem::take(&mut *pool)
         };
@@ -2934,17 +3013,18 @@ void look() {
     }
 
     #[test]
-    fn parse_reclaim_defaults_on_and_honors_opt_out() {
-        assert!(parse_reclaim(None));
+    fn parse_reclaim_defaults_off_and_honors_opt_in() {
+        assert!(!parse_reclaim(None));
         assert!(parse_reclaim(Some("1")));
-        assert!(parse_reclaim(Some("")));
+        assert!(!parse_reclaim(Some("")));
         assert!(!parse_reclaim(Some("0")));
         assert!(!parse_reclaim(Some(" 0 ")));
     }
 
     #[test]
     fn floor_saturates_instead_of_wrapping() {
-        assert_eq!(parse_floor(None), 512 << 10);
+        assert_eq!(parse_floor(None), 2 << 20);
+        assert_eq!(TILED_MIN_DIM, 1024);
         assert_eq!(parse_floor(Some("0")), 64 << 10);
         assert_eq!(parse_floor(Some("2048")), 2048 << 10);
         assert_eq!(parse_floor(Some(&(1u64 << 54).to_string())), u64::MAX);
@@ -3046,6 +3126,7 @@ void look() {
             claimed: AtomicU32::new(0),
             last_used: AtomicU64::new(0),
             demote_floor: AtomicU32::new(0),
+            min_descriptor_lod: AtomicU32::new(u32::MAX),
             pending_demotion: Mutex::new(None),
         };
         assert_eq!(tiled.claim(1 << 0), 1 << 0);
@@ -3070,10 +3151,15 @@ void look() {
         assert_eq!(DEFAULT_DEMOTE_VRAM_PERCENT, 62);
         assert_eq!(parse_demote_vram_percent(None), 62);
         assert_eq!(parse_demote_vram_percent(Some("70")), 70);
-        assert!(!parse_wanted(None));
+        assert!(parse_wanted(None));
         assert!(parse_wanted(Some("1")));
         assert!(!parse_wanted(Some("0")));
         assert!(!parse_wanted(Some(" 0 ")));
+        // ST-2: never allow demotion when live descriptors reference a lower min_lod.
+        assert!(can_safely_demote(1, 0, 1), "no live descriptors -> safe");
+        assert!(!can_safely_demote(2, 0, 1), "live descriptor at mip 0 -> refuse demote to 1");
+        assert!(can_safely_demote(2, 2, 1), "live descriptor clamped at mip 2 -> safe to demote to 1");
+        assert!(can_safely_demote(2, 1, 1), "live descriptor clamped at mip 1 -> safe to demote to 1");
         assert_eq!(DEMOTE_IDLE_MODERATE_FRAMES, 180);
         assert_eq!(DEMOTE_IDLE_SEVERE_FRAMES, 180);
 
@@ -3161,17 +3247,41 @@ void look() {
 
     #[test]
     fn pool_heap_selection_prefers_higher_occupancy_and_lower_index() {
+        assert_eq!(heap_tier_tiles(1), SMALL_HEAP_TILES);
+        assert_eq!(heap_tier_tiles(64), SMALL_HEAP_TILES);
+        assert_eq!(heap_tier_tiles(65), HEAP_TILES);
+        assert_eq!(heap_tier_tiles(256), HEAP_TILES);
+
+        // Large tier (`65..=256` tiles -> 16 MiB heaps):
         // Heap 0: 100 free (occupied), Heap 1: 200 free (less occupied), Heap 2: 256 free (empty spare)
-        let heaps = [(0, 100u32), (1, 200u32), (2, HEAP_TILES)];
-        // 16 tiles fits in all -> picks highest-occupancy (smallest free_count = 100 -> heap 0)
-        assert_eq!(select_pool_heap(heaps.iter().copied(), 16), Some(0));
+        let large_heaps = [
+            (0, 100u32, HEAP_TILES),
+            (1, 200u32, HEAP_TILES),
+            (2, HEAP_TILES, HEAP_TILES),
+        ];
+        // 80 tiles fits in all large heaps -> picks tightest occupied fit (heap 0)
+        assert_eq!(select_pool_heap(large_heaps.iter().copied(), 80), Some(0));
         // 150 tiles skips heap 0, prefers partially occupied heap 1 over empty spare heap 2
-        assert_eq!(select_pool_heap(heaps.iter().copied(), 150), Some(1));
+        assert_eq!(select_pool_heap(large_heaps.iter().copied(), 150), Some(1));
         // 256 tiles uses empty spare heap 2
-        assert_eq!(select_pool_heap(heaps.iter().copied(), 256), Some(2));
+        assert_eq!(select_pool_heap(large_heaps.iter().copied(), 256), Some(2));
+        // Small allocation (`<= 64` tiles) MUST NOT fragment 16 MiB large heaps!
+        assert_eq!(select_pool_heap(large_heaps.iter().copied(), 16), None);
+
+        // Small tier (`1..=64` tiles -> 4 MiB heaps):
+        let mixed = [
+            (0, 100u32, HEAP_TILES),
+            (1, 24u32, SMALL_HEAP_TILES),
+            (2, 48u32, SMALL_HEAP_TILES),
+            (3, SMALL_HEAP_TILES, SMALL_HEAP_TILES),
+        ];
+        assert_eq!(select_pool_heap(mixed.iter().copied(), 16), Some(1));
+        assert_eq!(select_pool_heap(mixed.iter().copied(), 32), Some(2));
+        assert_eq!(select_pool_heap(mixed.iter().copied(), 64), Some(3));
+
         // Tie in occupancy -> prefers lower index so upper heap drains naturally
-        let tied = [(0, 128u32), (1, 128u32)];
-        assert_eq!(select_pool_heap(tied.iter().copied(), 32), Some(0));
+        let tied = [(0, 32u32, SMALL_HEAP_TILES), (1, 32u32, SMALL_HEAP_TILES)];
+        assert_eq!(select_pool_heap(tied.iter().copied(), 16), Some(0));
     }
 
     #[test]
@@ -3206,7 +3316,22 @@ void look() {
         give_back(i0, &r0);
         assert_eq!(STATS[3].load(Ordering::Relaxed), heap_bytes);
         assert_eq!(STATS[8].load(Ordering::Relaxed), returned_before + 2);
-        rig.check("eager 16 MiB empty-heap reclamation");
+
+        // Small-tier (`<= 64` tiles -> 4 MiB) allocations stay isolated from the 16 MiB warm spare
+        // and keep at most 1 small warm spare of their own.
+        let small_bytes = u64::from(SMALL_HEAP_TILES) * TILE;
+        assert_eq!(small_bytes, 4 << 20);
+        let (_, s0, sr0) = take(&rig.device, 16).expect("small heap 0");
+        let (_, s1, sr1) = take(&rig.device, SMALL_HEAP_TILES).expect("small heap 1");
+        assert_ne!(s0, i0, "small allocation must not fragment 16 MiB large spare");
+        assert_ne!(s1, s0);
+        assert_eq!(STATS[3].load(Ordering::Relaxed), heap_bytes + 2 * small_bytes);
+        give_back(s1, &sr1);
+        assert_eq!(STATS[3].load(Ordering::Relaxed), heap_bytes + 2 * small_bytes);
+        give_back(s0, &sr0);
+        assert_eq!(STATS[3].load(Ordering::Relaxed), heap_bytes + small_bytes);
+        assert_eq!(STATS[8].load(Ordering::Relaxed), returned_before + 3);
+        rig.check("eager 4 MiB / 16 MiB tiered empty-heap reclamation");
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub(crate) fn on() -> bool {
 /// equal and the card's word is another one, it is counted, and the first
 /// found is kept: its offset, the card's value, the CPU's.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 cbuffer Look : register(b0) { uint at; uint words; uint was; uint now; uint found_at; };
 ByteAddressBuffer card : register(t0);
 ByteAddressBuffer cpu : register(t1);

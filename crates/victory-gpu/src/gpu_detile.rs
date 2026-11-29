@@ -32,21 +32,24 @@ use windows::core::{Interface, s};
 
 use crate::host::{Host, host};
 
-/// Default scratch ring capacity (48 MiB, sized for large streaming texture batches).
-const DEFAULT_RING_MB: u64 = 48;
+/// Default scratch ring capacity (96 MiB, sized for large streaming texture bursts).
+const DEFAULT_RING_MB: u64 = 96;
 const MIN_RING_MB: u64 = 16;
-const MAX_RING_MB: u64 = 128;
+const MAX_RING_MB: u64 = 256;
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT` = 512 bytes so every sub-allocated
 /// slice preserves `GetCopyableFootprints` offset alignment.
 const RING_ALIGN: u64 = 512;
 /// Number of command allocator/list slots on the dedicated compute queue.
-const COMPUTE_SLOTS: usize = 4;
+const COMPUTE_SLOTS: usize = 8;
 
 /// Telemetry counters (`V2 #5` visibility):
 /// `[0]` batches submitted, `[1]` textures detiled, `[2]` compute dispatches,
 /// `[3]` linear bytes detiled, `[4]` dedicated compute-queue batches,
 /// `[5]` ring wrap-arounds, `[6]` ring wait stalls, `[7]` oversized fallbacks.
 static TELEMETRY: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+/// Pooled/transient overflow staging allocations used when the compute ring is
+/// full, avoiding synchronous `wait_fence(oldest)` ring stalls.
+static RING_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether GPU compute texture detiling is enabled (`VICTORY_GPU_DETILE=1`).
 /// Opt-in, default off.
@@ -155,6 +158,7 @@ fn record_telemetry(
             avg_tex_per_batch = format_args!("{:.2}", total_tex as f64 / batches.max(1) as f64),
             ring_wraps = TELEMETRY[5].load(Ordering::Relaxed),
             ring_stalls = TELEMETRY[6].load(Ordering::Relaxed),
+            ring_overflows = RING_OVERFLOWS.load(Ordering::Relaxed),
             oversized = TELEMETRY[7].load(Ordering::Relaxed),
             "gpu_detile telemetry"
         );
@@ -445,7 +449,7 @@ struct DetileParams {
 const _: () = assert!(std::mem::size_of::<DetileParams>() == DETILE_PARAM_WORDS as usize * 4);
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=22, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 
 cbuffer DetileParams : register(b0) {
     uint width;
@@ -1823,6 +1827,27 @@ fn execute_compute_batch_owned(
                     break;
                 }
                 RingAlloc::Full => {
+                    // First reclaim any fences that completed since batch start without blocking.
+                    detiler.reclaim_completed();
+                    if let RingAlloc::Slice { offset, wrapped, .. } = detiler.ring.alloc(need, RING_ALIGN) {
+                        if wrapped {
+                            TELEMETRY[5].fetch_add(1, Ordering::Relaxed);
+                        }
+                        chunk.push((item, Some(offset), None));
+                        chunk_stagings.push(entry.staging.clone());
+                        chunk_textures.push(entry.dst_texture.clone());
+                        break;
+                    }
+                    // Fall back to pooled (or fence-retired transient) overflow staging
+                    // instead of stalling synchronously on `detiler.wait_fence(oldest)`.
+                    if let Some(overflow) = detiler.alloc_oversized(host, need) {
+                        RING_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+                        chunk.push((item, None, Some(overflow)));
+                        chunk_stagings.push(entry.staging.clone());
+                        chunk_textures.push(entry.dst_texture.clone());
+                        break;
+                    }
+                    // Last-resort fallback only if overflow allocation itself failed (OOM).
                     if !chunk.is_empty() {
                         last_fence = detiler.submit_chunk(
                             host,
@@ -1917,8 +1942,20 @@ pub(crate) fn execute_compute_batch(
                     break;
                 }
                 RingAlloc::Full => {
-                    // Flush any accumulated items first so their fence can advance,
-                    // then wait on the oldest in-flight ring lease.
+                    detiler.reclaim_completed();
+                    if let RingAlloc::Slice { offset, wrapped, .. } = detiler.ring.alloc(need, RING_ALIGN) {
+                        if wrapped {
+                            TELEMETRY[5].fetch_add(1, Ordering::Relaxed);
+                        }
+                        chunk.push((item, Some(offset), None));
+                        break;
+                    }
+                    if let Some(overflow) = detiler.alloc_oversized(host, need) {
+                        RING_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+                        chunk.push((item, None, Some(overflow)));
+                        break;
+                    }
+                    // Last-resort fallback only if overflow allocation itself failed (OOM).
                     if !chunk.is_empty() {
                         last_fence =
                             detiler.submit_chunk(host, pass, &chunk, false, Vec::new(), Vec::new())?;
@@ -1932,7 +1969,6 @@ pub(crate) fn execute_compute_batch(
                         }
                         detiler.reclaim_completed();
                     } else {
-                        // Should never happen because Oversized is handled above.
                         return None;
                     }
                 }
@@ -3248,6 +3284,8 @@ mod tests {
         assert!(!parse_compute_enabled(Some("0")));
         assert!(!parse_compute_enabled(Some(" 0 ")));
 
+        assert_eq!(DEFAULT_RING_MB, 96);
+        assert_eq!(COMPUTE_SLOTS, 8);
         assert_eq!(parse_ring_bytes(None), DEFAULT_RING_MB << 20);
         assert_eq!(parse_ring_bytes(Some("4")), MIN_RING_MB << 20);
         assert_eq!(parse_ring_bytes(Some("32")), 32 << 20);
@@ -3753,6 +3791,7 @@ mod tests {
         let delta_textures = after[1] - before[1];
         let delta_bytes = after[3] - before[3];
         let delta_compute_batches = after[4] - before[4];
+        let delta_ring_stalls = after[6] - before[6];
         let delta_oversized = after[7] - before[7];
         let avg_tex_per_batch = delta_textures as f64 / delta_batches.max(1) as f64;
 
@@ -3762,6 +3801,7 @@ mod tests {
             avg_tex_per_batch > 1.0,
             "expected avg_tex_per_batch > 1.0, got {avg_tex_per_batch:.2}"
         );
+        assert_eq!(delta_ring_stalls, 0, "expected ring_stalls == 0 with pooled overflow");
         assert_eq!(delta_oversized, 0, "expected oversized == 0 under ring streaming");
 
         // Verify last texture landed bit-exact and returned to COMMON.

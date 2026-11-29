@@ -471,6 +471,69 @@ mod tests {
         assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
         assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
             .is_err());
+
+        // Mesh outputs (stage 13, with per-primitive outputs present) and pixel inputs (stage 0)
+        // must also recover their PSV0 interpolation modes for packed rows.
+        let prim = SigElement {
+            name: "PRIM".into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let ms_psv = super::psv(&Psv {
+            stage: 13,
+            flag: false,
+            inputs: &[],
+            outputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
+            prims: &[prim],
+            mesh: Some((
+                super::super::shader::Mesh {
+                    max_vertices: 32,
+                    max_primitives: 32,
+                    topology: 2,
+                },
+                0,
+            )),
+            geometry: None,
+            bindings: &[],
+            threads: [32, 1, 1],
+            wave_size: None,
+        });
+        let mut ms_recovered = super::super::signature(&signature(&outputs, false)).unwrap();
+        ms_recovered[1].interp = 2;
+        super::super::signature_interpolation(&ms_psv, crate::native::HwStage::Ms, &mut ms_recovered)
+            .unwrap();
+        assert_eq!(
+            ms_recovered.iter().map(|e| e.interp).collect::<Vec<_>>(),
+            [1, 1, 2]
+        );
+
+        let ps_psv = super::psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let mut ps_recovered = super::super::signature(&signature(&outputs, true)).unwrap();
+        ps_recovered[1].interp = 2;
+        super::super::signature_interpolation(&ps_psv, crate::native::HwStage::Ps, &mut ps_recovered)
+            .unwrap();
+        assert_eq!(
+            ps_recovered.iter().map(|e| e.interp).collect::<Vec<_>>(),
+            [1, 1, 2]
+        );
     }
 
     #[test]

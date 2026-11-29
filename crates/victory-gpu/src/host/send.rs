@@ -68,7 +68,7 @@ pub(crate) fn words_under() -> bool {
 }
 
 const SCATTER: &str = r#"
-#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 cbuffer Part : register(b0) { uint at; uint count; };
 ByteAddressBuffer pairs : register(t0);
 RWByteAddressBuffer card : register(u0);
@@ -132,10 +132,10 @@ static SPARE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Number of buffers currently retained in [`SPARE`].
 static SPARE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Default [`SPARE`] retention cap in MiB (`192 MiB`, holding two in-flight
-/// frames of 40–75 MiB submissions so `send::memory` never churns BAR/L0
-/// `CreateCommittedResource` allocations or triggers OS page-fault storms).
-const DEFAULT_SPARE_MB: u64 = 192;
+/// Default [`SPARE`] retention cap in MiB (`96 MiB`, sufficient once AVX2
+/// `changes_only` keeps `VICTORY_SEND_OWN` below 20 MiB/f without churning
+/// `CreateCommittedResource` or inflating SHR).
+const DEFAULT_SPARE_MB: u64 = 96;
 
 fn resolve_kept_bytes(env: Option<&str>) -> u64 {
     let mb = env
@@ -463,6 +463,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
+    let _staging_guards: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.read_staging_lock()).collect();
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut pair_groups: Vec<(usize, std::ops::Range<usize>, usize)> = Vec::new();
     for (((shadow, _), copy), short_span) in dirty.iter().zip(&copies).zip(copy_short_spans) {
@@ -484,6 +485,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let parallel = should_parallelize_take(total_bytes, total_words);
     fill_staging(&moves, &all_shorts, &pair_groups, parallel);
+    drop(_staging_guards);
     STATS[0].fetch_add(total_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(total_words, Ordering::Relaxed);
@@ -576,13 +578,13 @@ mod tests {
     };
 
     #[test]
-    fn spare_cap_defaults_to_192_mib_and_evicts_duplicates_then_lru() {
+    fn spare_cap_defaults_to_96_mib_and_evicts_duplicates_then_lru() {
         const MIB: u64 = 1 << 20;
         assert_eq!(resolve_kept_bytes(None), DEFAULT_SPARE_MB * MIB);
-        assert_eq!(DEFAULT_SPARE_MB, 192);
+        assert_eq!(DEFAULT_SPARE_MB, 96);
         assert_eq!(resolve_kept_bytes(Some("128")), 128 * MIB);
         assert_eq!(resolve_kept_bytes(Some("0")), 0);
-        assert_eq!(resolve_kept_bytes(Some("bad")), 192 * MIB);
+        assert_eq!(resolve_kept_bytes(Some("bad")), 96 * MIB);
         assert_eq!(super::bucket_size(100 << 10), 512 << 10);
         assert_eq!(super::bucket_size(3 << 20), 4 << 20);
         assert_eq!(super::bucket_size(33 << 20), 36 << 20);

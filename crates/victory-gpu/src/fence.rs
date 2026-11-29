@@ -6,8 +6,60 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
+
+/// Small pool of reusable Win32 auto-reset events for synchronous blocking
+/// `ID3D12Fence::SetEventOnCompletion(value, NULL)` waits.
+#[cfg(windows)]
+static WAIT_EVENTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+#[cfg(windows)]
+const MAX_POOLED_EVENTS: usize = 32;
+
+#[cfg(windows)]
+struct PooledEvent(usize);
+
+#[cfg(windows)]
+impl PooledEvent {
+    fn acquire() -> Option<Self> {
+        if let Some(handle) = WAIT_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            // SAFETY: valid auto-reset event handle from our pool.
+            unsafe { windows_sys::Win32::System::Threading::ResetEvent(handle as *mut c_void) };
+            return Some(Self(handle));
+        }
+        // SAFETY: create an unnamed auto-reset event initially non-signaled.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        (!handle.is_null()).then_some(Self(handle as usize))
+    }
+
+    fn raw(&self) -> usize {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PooledEvent {
+    fn drop(&mut self) {
+        // SAFETY: valid event handle owned by this guard.
+        unsafe { windows_sys::Win32::System::Threading::ResetEvent(self.0 as *mut c_void) };
+        let mut pool = WAIT_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < MAX_POOLED_EVENTS {
+            pool.push(self.0);
+        } else {
+            drop(pool);
+            // SAFETY: pool is full; close the surplus handle.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as *mut c_void) };
+        }
+    }
+}
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
     guid(
@@ -104,49 +156,70 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
+        // Per D3D12 spec, a null event handle blocks synchronously until the
+        // fence reaches `value`. Register a pooled auto-reset Win32 event while
+        // still holding `fence.waiters` so a concurrent `set()` cannot miss it.
         #[cfg(windows)]
-        if crate::host::late() {
-            drop(waiters);
-            crate::queue::before_sync();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
+        {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+            if let Some(pooled) = PooledEvent::acquire() {
+                let raw = pooled.raw();
+                waiters.push((value, raw));
+                drop(waiters);
+                if crate::host::late() {
+                    crate::queue::before_sync();
+                    crate::host::settle_for_fence();
+                }
+                loop {
+                    if fence.value.load(Ordering::Acquire) >= value {
+                        break;
+                    }
+                    // SAFETY: `raw` is a valid auto-reset Win32 event handle.
+                    let status = unsafe { WaitForSingleObject(raw as *mut c_void, 10) };
+                    if status == WAIT_OBJECT_0 || fence.value.load(Ordering::Acquire) >= value {
+                        break;
+                    }
+                    crate::queue::release_held(false);
+                }
+                // Remove any unconsumed entry before returning the handle to the pool.
+                let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                waiters.retain(|&(_, h)| h != raw);
+                drop(waiters);
                 return S_OK;
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            // Fallback if `CreateEventW` fails: block via `WaitOnAddress`.
+            drop(waiters);
+            if crate::host::late() {
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
+            }
             loop {
                 let current = fence.value.load(Ordering::Acquire);
                 if current >= value {
                     return S_OK;
                 }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let ms = (deadline - now).as_millis().min(10) as u32;
-                // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
+                // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or 10ms poll.
                 unsafe {
                     windows_sys::Win32::System::Threading::WaitOnAddress(
                         (&raw const fence.value).cast(),
                         (&raw const current).cast(),
                         size_of::<u64>(),
-                        ms.max(1),
+                        10,
                     );
                 }
                 crate::queue::release_held(false);
             }
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait timed out");
-            return E_NOTIMPL;
         }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
+        #[cfg(not(windows))]
+        {
+            drop(waiters);
+            while fence.value.load(Ordering::Acquire) < value {
+                std::thread::yield_now();
+            }
+            return S_OK;
+        }
     }
     waiters.push((value, event as usize));
     S_OK
@@ -232,13 +305,32 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
+        assert_eq!(wait(f, 5, std::ptr::null_mut()), S_OK, "null event already reached");
         // The title reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn null_event_blocks_synchronously_until_fence_is_signaled() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let f_addr = f as usize;
+        let wait = slot::<extern "system" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let signaler = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let ptr = f_addr as This;
+            let sig = slot::<extern "system" fn(This, u64) -> HRESULT>(ptr, 0x50);
+            assert_eq!(sig(ptr, 9), S_OK);
+        });
+        assert_eq!(wait(f, 9, std::ptr::null_mut()), S_OK);
+        assert_eq!(completed(f), 9);
+        signaler.join().unwrap();
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 

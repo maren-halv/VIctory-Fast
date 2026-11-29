@@ -30,8 +30,10 @@ pub static IID: Iid = guid(
 
 /// The levels the device answers to, as on PC: `ID3D12Device1` to
 /// `ID3D12Device8`, and `ID3D12Device11`, which the title creates
-/// its device as. Each level's table is the one before plus its methods.
-const LEVEL_IIDS: [Iid; 9] = [
+/// its device as; then `ID3D12Device9` and `ID3D12Device10`, last so that the
+/// others keep their places. Each level's table is the one before plus its
+/// methods.
+const LEVEL_IIDS: [Iid; 11] = [
     guid(
         0x77acce80,
         0x638e,
@@ -85,6 +87,18 @@ const LEVEL_IIDS: [Iid; 9] = [
         0xd457,
         0x444e,
         [0xb4, 0xdd, 0x23, 0x66, 0xe4, 0x5a, 0xee, 0x39],
+    ),
+    guid(
+        0x4c80e962,
+        0xf032,
+        0x4f60,
+        [0xbc, 0x9e, 0xeb, 0xc2, 0xcf, 0xa1, 0xd8, 0x3c],
+    ),
+    guid(
+        0x517f8718,
+        0xaa66,
+        0x49f9,
+        [0xb0, 0x2b, 0xa7, 0xab, 0x89, 0xc0, 0x60, 0x31],
     ),
 ];
 
@@ -262,6 +276,127 @@ const OPTIONS: [u32; 16] = [
     2,  // resource heap tier
 ];
 
+/// Expected struct byte size for standard PC-layout `D3D12_FEATURE` queries
+/// forwarded to the host device (`OPTIONS1..OPTIONS21`, `SHADER_MODEL`, etc.).
+fn forwarded_feature_size(feature: u32) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        return match feature {
+            5 => Some(size_of::<D3D12_FEATURE_DATA_FORMAT_INFO>()),
+            6 => Some(size_of::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>()),
+            7 => Some(size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>()),
+            8 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>()),
+            10 => Some(size_of::<D3D12_FEATURE_DATA_PROTECTED_RESOURCE_SESSION_SUPPORT>()),
+            12 => Some(size_of::<D3D12_FEATURE_DATA_ROOT_SIGNATURE>()),
+            18 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS2>()),
+            19 => Some(size_of::<D3D12_FEATURE_DATA_SHADER_CACHE>()),
+            20 => Some(size_of::<D3D12_FEATURE_DATA_COMMAND_QUEUE_PRIORITY>()),
+            21 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS3>()),
+            22 => Some(size_of::<D3D12_FEATURE_DATA_EXISTING_HEAPS>()),
+            23 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS4>()),
+            24 => Some(size_of::<D3D12_FEATURE_DATA_SERIALIZATION>()),
+            25 => Some(size_of::<D3D12_FEATURE_DATA_CROSS_NODE>()),
+            27 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>()),
+            28 => Some(size_of::<D3D12_FEATURE_DATA_DISPLAYABLE>()),
+            30 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS6>()),
+            32 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>()),
+            36 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS8>()),
+            37 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS9>()),
+            39 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS10>()),
+            40 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS11>()),
+            41 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>()),
+            42 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS13>()),
+            43 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS14>()),
+            44 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS15>()),
+            45 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>()),
+            46 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS17>()),
+            47 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS18>()),
+            48 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS19>()),
+            49 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS20>()),
+            50 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS21>()),
+            _ => None,
+        };
+    }
+    #[cfg(not(windows))]
+    match feature {
+        5 => Some(8),
+        6 => Some(12),
+        7 => Some(4),
+        8 => Some(24),
+        10 => Some(12),
+        12 => Some(4),
+        18 => Some(8),
+        19 => Some(4),
+        20 => Some(16),
+        21 => Some(20),
+        22 => Some(4),
+        23 => Some(16),
+        24 => Some(8),
+        25 => Some(8),
+        27 => Some(12),
+        28 => Some(8),
+        30 => Some(20),
+        32 => Some(8),
+        36 => Some(4),
+        37 => Some(24),
+        39 => Some(8),
+        40 => Some(4),
+        41 => Some(12),
+        42 => Some(20),
+        43 => Some(8),
+        44 => Some(8),
+        45 => Some(8),
+        46 => Some(8),
+        47 => Some(4),
+        48 => Some(44),
+        49 => Some(4),
+        50 => Some(20),
+        _ => None,
+    }
+}
+
+/// Applies Scarlett-compatible safety masking after forwarding a feature query
+/// to the host device (or provides conservative defaults when headless).
+fn headless_feature_fallback(feature: u32, data: *mut c_void, size: usize) -> HRESULT {
+    // SAFETY: caller checked `data` is non-null and `size` equals `forwarded_feature_size`.
+    unsafe {
+        let req_u32 = if size >= 4 { data.cast::<u32>().read_unaligned() } else { 0 };
+        std::ptr::write_bytes(data.cast::<u8>(), 0, size);
+        match feature {
+            // SHADER_MODEL: clamp requested model to SM 6.6 (0x66).
+            7 => {
+                data.cast::<u32>()
+                    .write_unaligned(if req_u32 == 0 { 0x66 } else { req_u32.min(0x66) });
+            }
+            // ROOT_SIGNATURE: Version 1.1 (0x2).
+            12 => {
+                data.cast::<u32>()
+                    .write_unaligned(if req_u32 == 0 { 2 } else { req_u32.min(2) });
+            }
+            // D3D12_OPTIONS1: WaveOps=1, WaveLaneCountMin=32, Max=64, Total=2560, ExpandedCompute=1, Int64=1.
+            8 => {
+                data.cast::<[u32; 6]>()
+                    .write_unaligned([1, 32, 64, 2560, 1, 1]);
+            }
+            // D3D12_OPTIONS2: DepthBoundsTestSupported=1, ProgrammableSamplePositionsTier=0.
+            18 => {
+                data.cast::<[u32; 2]>().write_unaligned([1, 0]);
+            }
+            // D3D12_OPTIONS5: SRVOnlyTiledResourceTier3=1, RenderPassesTier=2, RaytracingTier=11 (1.1).
+            27 => {
+                data.cast::<[u32; 3]>().write_unaligned([1, 2, 11]);
+            }
+            // D3D12_OPTIONS7: MeshShaderTier=10 (Tier 1), SamplerFeedbackTier=0.
+            32 => {
+                data.cast::<[u32; 2]>().write_unaligned([10, 0]);
+            }
+            _ => {}
+        }
+    }
+    S_OK
+}
+
 extern "system" fn check_feature_support(
     _: This,
     feature: u32,
@@ -273,18 +408,26 @@ extern "system" fn check_feature_support(
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
+    const ARCHITECTURE1: u32 = 16;
+    if data.is_null() {
+        return E_INVALIDARG;
+    }
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
-        _ => {
-            tracing::warn!(feature, size, "device feature query not implemented");
-            return E_NOTIMPL;
-        }
+        ARCHITECTURE1 => 20,
+        f => match forwarded_feature_size(f) {
+            Some(sz) => sz,
+            None => {
+                tracing::warn!(feature, size, "device feature query not implemented");
+                return E_NOTIMPL;
+            }
+        },
     };
-    if data.is_null() || size as usize != expected {
+    if size as usize != expected {
         return E_INVALIDARG;
     }
     match feature {
@@ -303,11 +446,48 @@ extern "system" fn check_feature_support(
             a[1..].copy_from_slice(&[0, 1, 1]);
             S_OK
         }
+        ARCHITECTURE1 => {
+            // SAFETY: checked size and non-null.
+            let a = unsafe { &mut *data.cast::<[u32; 5]>() };
+            if a[0] != 0 {
+                return E_INVALIDARG; // one node only
+            }
+            // Not tile-based; unified, cache-coherent memory; non-isolated MMU.
+            a[1..].copy_from_slice(&[0, 1, 1, 0]);
+            S_OK
+        }
+        FEATURE_LEVELS => feature_levels(data),
         FORMAT_SUPPORT => {
             // SAFETY: checked size and non-null.
             let q = unsafe { &mut *data.cast::<[u32; 3]>() };
-            // shortcut: every use of every format; answer from the host
-            // device once there is one.
+            #[cfg(windows)]
+            if let Some(host) = crate::host::host() {
+                use windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_FORMAT_SUPPORT;
+                let mut host_q = [crate::resource::pc_format(q[0]), 0, 0];
+                // SAFETY: valid 12-byte D3D12_FEATURE_DATA_FORMAT_SUPPORT buffer.
+                match unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_FORMAT_SUPPORT,
+                        host_q.as_mut_ptr().cast(),
+                        12,
+                    )
+                } {
+                    Ok(()) => {
+                        q[1] = host_q[1];
+                        q[2] = host_q[2];
+                        return S_OK;
+                    }
+                    Err(e) => {
+                        // Console-specific format rejected by host: fall back cleanly.
+                        tracing::debug!(
+                            format = q[0],
+                            pc_format = host_q[0],
+                            error = %e,
+                            "host CheckFeatureSupport(FORMAT_SUPPORT) rejected format; using fallback mask"
+                        );
+                    }
+                }
+            }
             q[1] = 0x7fff_ffff;
             q[2] = 0xffff;
             S_OK
@@ -315,12 +495,44 @@ extern "system" fn check_feature_support(
         MULTISAMPLE => {
             // SAFETY: checked size and non-null.
             let q = unsafe { &mut *data.cast::<[u32; 4]>() };
+            #[cfg(windows)]
+            if let Some(host) = crate::host::host() {
+                use windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS;
+                let mut host_q = [crate::resource::pc_format(q[0]), q[1], q[2], 0];
+                // SAFETY: valid 16-byte D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS buffer.
+                if unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                        host_q.as_mut_ptr().cast(),
+                        16,
+                    )
+                }
+                .is_ok()
+                {
+                    q[3] = host_q[3];
+                    return S_OK;
+                }
+            }
             // Format, sample count, flags in; one quality level out for the
             // counts the hardware has.
             q[3] = u32::from(matches!(q[1], 1 | 2 | 4 | 8));
             S_OK
         }
-        _ => feature_levels(data),
+        f => {
+            #[cfg(windows)]
+            if let Some(host) = crate::host::host() {
+                use windows::Win32::Graphics::Direct3D12::D3D12_FEATURE;
+                // SAFETY: `data` is non-null and `size` matches the exact D3D12 feature struct size.
+                return match unsafe {
+                    host.device
+                        .CheckFeatureSupport(D3D12_FEATURE(f as i32), data, size)
+                } {
+                    Ok(()) => S_OK,
+                    Err(e) => e.code().0,
+                };
+            }
+            headless_feature_fallback(f, data, expected)
+        }
     }
 }
 
@@ -346,18 +558,13 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it. They are the console's
-/// pipelines from precompiled binaries (code and metadata per stage, the
-/// title's root signature, a register image), called in one burst while
-/// loading: a cache. On failure the title makes the same pipeline later the
-/// usual way (`create_stream`), so nothing goes missing (upstream VIctory
-/// #3163 reports the same). The calls fail as they always did, with `out`
-/// null, and the first ones log what the description holds.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Device methods 0x1c8 and 0x218 (`SLOT`): Xbox Scarlett precompiled binary
+/// PSO cache hooks (`CreateGraphicsPipelineStateFromBinary` /
+/// `CreateComputePipelineStateFromBinary`) taking `(this, description, iid, out)`.
+/// Their blobs hold raw RDNA2 register images rather than portable D3D12 state
+/// structs; returning `E_NOTIMPL` with `*out = null` cleanly directs the title
+/// onto its standard `CreatePipelineState` (`create_stream`) fallback path
+/// without spamming warnings or kernel memory probes during load bursts.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -371,31 +578,13 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>().0.iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        tracing::warn!(
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    if calls == 1 {
+        tracing::debug!(
             slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "console precompiled PSO cache hook unsupported; title will fall back to CreatePipelineState"
         );
     }
     E_NOTIMPL
@@ -412,6 +601,199 @@ extern "system" fn removed_reason(_: This) -> HRESULT {
         }
     }
     S_OK
+}
+
+/// Device method 0x288 (`GetFrameStatisticsX`): no statistics are kept, so
+/// write `*count = 0` and return `S_FALSE` (the console's answer when none
+/// exist for the token).
+extern "system" fn frame_statistics(
+    this: This,
+    token: u64,
+    kinds: u32,
+    count: *mut u32,
+    out: *mut u8,
+) -> HRESULT {
+    let _ = frame::statistics(this, token, kinds, count, out);
+    S_FALSE
+}
+
+/// Wire layout matching `resource::AllocationInfo` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AllocInfo {
+    size: u64,
+    alignment: u64,
+}
+const _: () = assert!(size_of::<AllocInfo>() == size_of::<resource::AllocationInfo>());
+
+/// Wire layout matching `resource::AllocationInfo1` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AllocInfo1 {
+    offset: u64,
+    alignment: u64,
+    size: u64,
+}
+const _: () = assert!(size_of::<AllocInfo1>() == size_of::<resource::AllocationInfo1>());
+
+/// Console `D3D12_RESOURCE_DESC1`: 52 bytes of plain `ResourceDesc` fields
+/// immediately followed by the 12-byte sampler-feedback mip region (64 bytes
+/// total, not 72).
+const RESOURCE_DESC_FIELDS: usize = 52;
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct ResourceDesc1Wire {
+    fields: [u8; RESOURCE_DESC_FIELDS],
+    mip_region: [u32; 3],
+}
+const _: () = assert!(size_of::<ResourceDesc1Wire>() == 64);
+const _: () = assert!(size_of::<resource::ResourceDesc>() == 56);
+
+fn query_single_resource(
+    this: This,
+    visible: u32,
+    fields: &[u8; RESOURCE_DESC_FIELDS],
+) -> Option<AllocInfo1> {
+    // 72-byte, 8-byte-aligned staging slot so `resource::allocation_info2`
+    // reads element 0 safely whether `resource::ResourceDesc1` is 64 or 72 bytes.
+    let mut wire = [0u64; 9];
+    // SAFETY: `wire` is 72 bytes >= `RESOURCE_DESC_FIELDS`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            fields.as_ptr(),
+            wire.as_mut_ptr().cast::<u8>(),
+            RESOURCE_DESC_FIELDS,
+        );
+    }
+    let mut total = AllocInfo {
+        size: 0,
+        alignment: 0,
+    };
+    let mut each = AllocInfo1 {
+        offset: 0,
+        alignment: 0,
+        size: 0,
+    };
+    resource::allocation_info2(
+        (&raw mut total).cast(),
+        this,
+        visible,
+        1,
+        wire.as_ptr().cast(),
+        (&raw mut each).cast(),
+    );
+    (total.size != u64::MAX && each.alignment != 0).then_some(each)
+}
+
+fn place_resource_descs(
+    this: This,
+    visible: u32,
+    count: usize,
+    mut fields_at: impl FnMut(usize) -> [u8; RESOURCE_DESC_FIELDS],
+    each: *mut AllocInfo1,
+) -> AllocInfo {
+    const KIB_64: u64 = 64 << 10;
+    let mut total = AllocInfo {
+        size: 0,
+        alignment: KIB_64,
+    };
+    for i in 0..count {
+        let fields = fields_at(i);
+        let Some(one) = query_single_resource(this, visible, &fields) else {
+            if !each.is_null() {
+                // SAFETY: caller provides room for `count` entries.
+                unsafe {
+                    each.add(i).write(AllocInfo1 {
+                        offset: u64::MAX,
+                        alignment: 0,
+                        size: u64::MAX,
+                    });
+                }
+            }
+            return AllocInfo {
+                size: u64::MAX,
+                alignment: 0,
+            };
+        };
+        let offset = total.size.next_multiple_of(one.alignment);
+        if !each.is_null() {
+            // SAFETY: caller provides room for `count` entries.
+            unsafe {
+                each.add(i).write(AllocInfo1 {
+                    offset,
+                    alignment: one.alignment,
+                    size: one.size,
+                });
+            }
+        }
+        total.size = offset + one.size;
+        total.alignment = total.alignment.max(one.alignment);
+    }
+    total
+}
+
+/// Device method 0x2f8 (`ID3D12Device4::GetResourceAllocationInfo1`): computes
+/// total and per-resource placement for 56-byte `ResourceDesc` arrays.
+extern "system" fn allocation_info1(
+    out: *mut AllocInfo,
+    this: This,
+    visible: u32,
+    count: u32,
+    descs: *const resource::ResourceDesc,
+    each: *mut AllocInfo1,
+) -> *mut AllocInfo {
+    let n = if descs.is_null() { 0 } else { count as usize };
+    let total = place_resource_descs(
+        this,
+        visible,
+        n,
+        |i| {
+            let mut fields = [0u8; RESOURCE_DESC_FIELDS];
+            // SAFETY: caller passes `count` 56-byte `ResourceDesc` structs.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    descs.add(i).cast::<u8>(),
+                    fields.as_mut_ptr(),
+                    RESOURCE_DESC_FIELDS,
+                );
+            }
+            fields
+        },
+        each,
+    );
+    if !out.is_null() {
+        // SAFETY: caller passes room for the 16-byte return value.
+        unsafe { out.write(total) };
+    }
+    out
+}
+
+/// Device method 0x360 (`ID3D12Device8::GetResourceAllocationInfo2`): computes
+/// total and per-resource placement for 64-byte `D3D12_RESOURCE_DESC1` arrays.
+extern "system" fn allocation_info2(
+    out: *mut AllocInfo,
+    this: This,
+    visible: u32,
+    count: u32,
+    descs: *const ResourceDesc1Wire,
+    each: *mut AllocInfo1,
+) -> *mut AllocInfo {
+    let n = if descs.is_null() { 0 } else { count as usize };
+    let total = place_resource_descs(
+        this,
+        visible,
+        n,
+        |i| {
+            // SAFETY: caller passes `count` 64-byte `ResourceDesc1Wire` structs.
+            unsafe { (*descs.add(i)).fields }
+        },
+        each,
+    );
+    if !out.is_null() {
+        // SAFETY: caller passes room for the 16-byte return value.
+        unsafe { out.write(total) };
+    }
+    out
 }
 
 /// IUnknown 3, object methods 4, device methods 76 (0x18-0x290), then the
@@ -467,11 +849,22 @@ static FUNCTIONS: Table<160> = {
     f[78] = frame::set_interval as *const (); // 0x270
     f[79] = frame::schedule as *const (); // 0x278
     f[80] = frame::wait as *const (); // 0x280
-    f[81] = frame::statistics as *const (); // 0x288
+    f[81] = frame_statistics as *const (); // 0x288
     f[86] = pipeline::create_stream as *const (); // 0x2b0
-    f[108] = resource::allocation_info2 as *const (); // 0x360
+    f[95] = allocation_info1 as *const (); // 0x2f8
+    f[108] = allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
     f[133] = resource::create_at_address as *const (); // 0x428
+    // Unwritten methods that return a value, not an HRESULT: adapter id,
+    // driver hint's old value, debug flags, fence location handle, driver id
+    // check, view level index, "is debug server live".
+    f[43] = object::missing_value::<{ object::DEVICE }, 43> as *const (); // 0x158
+    f[49] = object::missing_value::<{ object::DEVICE }, 49> as *const (); // 0x188
+    f[53] = object::missing_value::<{ object::DEVICE }, 53> as *const (); // 0x1a8
+    f[64] = object::missing_value::<{ object::DEVICE }, 64> as *const (); // 0x200
+    f[103] = object::missing_value::<{ object::DEVICE }, 103> as *const (); // 0x338
+    f[117] = object::missing_value::<{ object::DEVICE }, 117> as *const (); // 0x3a8
+    f[135] = object::missing_value::<{ object::DEVICE }, 135> as *const (); // 0x438
     Table(f)
 };
 
@@ -599,5 +992,125 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn check_feature_support_forwards_options_shader_model_and_pso_cache_hooks() {
+        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        let device = device();
+        let check = slot::<Check>(device, 0x68);
+
+        // Null data / wrong sizes rejected cleanly.
+        assert_eq!(check(device, 7, std::ptr::null_mut(), 4), E_INVALIDARG);
+        let mut sm: u32 = 0x66;
+        assert_eq!(check(device, 7, (&raw mut sm).cast(), 8), E_INVALIDARG);
+        assert_eq!(check(device, 7, (&raw mut sm).cast(), 4), S_OK);
+        assert!(sm >= 0x51);
+
+        // FORMAT_SUPPORT for R8G8B8A8_UNORM (28).
+        let mut fmt_sup = [28u32, 0, 0];
+        assert_eq!(check(device, 3, fmt_sup.as_mut_ptr().cast(), 12), S_OK);
+        assert_ne!(fmt_sup[1], 0);
+
+        // ARCHITECTURE1 (16): node 0 succeeds, node 1 fails.
+        let mut arch1 = [0u32; 5];
+        assert_eq!(check(device, 16, arch1.as_mut_ptr().cast(), 20), S_OK);
+        assert_eq!(&arch1[1..], &[0, 1, 1, 0]);
+        let mut bad_arch1 = [1u32, 0, 0, 0, 0];
+        assert_eq!(check(device, 16, bad_arch1.as_mut_ptr().cast(), 20), E_INVALIDARG);
+
+        // OPTIONS1 (8), OPTIONS5 (27), OPTIONS6 (30), OPTIONS7 (32), OPTIONS12 (41).
+        let mut opt1 = [0u32; 6];
+        assert_eq!(check(device, 8, opt1.as_mut_ptr().cast(), 24), S_OK);
+        let mut opt5 = [0u32; 3];
+        assert_eq!(check(device, 27, opt5.as_mut_ptr().cast(), 12), S_OK);
+        let mut opt6 = [0u32; 5];
+        assert_eq!(check(device, 30, opt6.as_mut_ptr().cast(), 20), S_OK);
+        let mut opt7 = [0u32; 2];
+        assert_eq!(check(device, 32, opt7.as_mut_ptr().cast(), 8), S_OK);
+        let mut opt12 = [0u32; 3];
+        assert_eq!(check(device, 41, opt12.as_mut_ptr().cast(), 12), S_OK);
+
+        // Precompiled PSO cache hooks (slots 0x1c8 and 0x218): zero `*out` and return E_NOTIMPL.
+        type PsoHook = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        let dummy = [0u8; 16];
+        for offset in [0x1c8usize, 0x218usize] {
+            let hook = slot::<PsoHook>(device, offset);
+            let mut out: This = device;
+            assert_eq!(hook(device, std::ptr::null(), std::ptr::null(), &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+            out = device;
+            assert_eq!(hook(device, dummy.as_ptr(), std::ptr::null(), &mut out), E_NOTIMPL);
+            assert!(out.is_null());
+        }
+    }
+
+    #[test]
+    fn device_console_interface_parity_iids_allocation_info_and_missing_values() {
+        let dev = device();
+        // Device9 and Device10 IIDs are answered alongside Device11, plus IGraphicsUnknown.
+        for iid in [&LEVEL_IIDS[9], &LEVEL_IIDS[10], &object::GRAPHICS_UNKNOWN] {
+            let mut found = std::ptr::null();
+            assert_eq!(query_interface(dev, iid, &mut found), S_OK);
+            assert_eq!(found, dev);
+        }
+        // GetFrameStatisticsX (slot 81 = 0x288) zeroes count and returns S_FALSE.
+        type Stats = extern "system" fn(This, u64, u32, *mut u32, *mut u8) -> HRESULT;
+        let mut count = 99u32;
+        assert_eq!(
+            slot::<Stats>(dev, 81 * 8)(dev, 0, 0, &mut count, std::ptr::null_mut()),
+            S_FALSE
+        );
+        assert_eq!(count, 0);
+        // Unwritten value-returning device slots return 0 rather than E_NOTIMPL.
+        for idx in [43usize, 49, 53, 64, 103, 117, 135] {
+            assert_eq!(slot::<extern "system" fn() -> u64>(dev, idx * 8)(), 0);
+        }
+        // Device4::allocation_info1 (0x2f8) and Device8::allocation_info2 (0x360, 64-byte stride).
+        let (_, plain_desc) = resource::readback_test_descriptions();
+        let descs = [plain_desc, plain_desc];
+        type Info1 = extern "system" fn(
+            *mut AllocInfo,
+            This,
+            u32,
+            u32,
+            *const resource::ResourceDesc,
+            *mut AllocInfo1,
+        ) -> *mut AllocInfo;
+        let mut total1 = AllocInfo { size: 0, alignment: 0 };
+        let mut each1 = [AllocInfo1 { offset: 0, alignment: 0, size: 0 }; 2];
+        let ret1 = slot::<Info1>(dev, 95 * 8)(&mut total1, dev, 0, 2, descs.as_ptr(), each1.as_mut_ptr());
+        assert_eq!(ret1, &raw mut total1);
+        assert!(total1.size > 0 && total1.size != u64::MAX);
+        assert_eq!(each1[0].offset, 0);
+        assert_eq!(each1[1].offset, each1[0].size.next_multiple_of(each1[1].alignment));
+        assert_eq!(total1.size, each1[1].offset + each1[1].size);
+
+        // Two 64-byte ResourceDesc1Wire entries in an array must place identically to Info1.
+        let mut wire = [ResourceDesc1Wire { fields: [0; RESOURCE_DESC_FIELDS], mip_region: [0; 3] }; 2];
+        for (dst, src) in wire.iter_mut().zip(&descs) {
+            // SAFETY: `ResourceDesc` is 56 bytes >= 52 bytes of fields.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(src).cast::<u8>(),
+                    dst.fields.as_mut_ptr(),
+                    RESOURCE_DESC_FIELDS,
+                );
+            }
+        }
+        type Info2 = extern "system" fn(
+            *mut AllocInfo,
+            This,
+            u32,
+            u32,
+            *const ResourceDesc1Wire,
+            *mut AllocInfo1,
+        ) -> *mut AllocInfo;
+        let mut total2 = AllocInfo { size: 0, alignment: 0 };
+        let mut each2 = [AllocInfo1 { offset: 0, alignment: 0, size: 0 }; 2];
+        let ret2 = slot::<Info2>(dev, 108 * 8)(&mut total2, dev, 0, 2, wire.as_ptr(), each2.as_mut_ptr());
+        assert_eq!(ret2, &raw mut total2);
+        assert_eq!(total2, total1);
+        assert_eq!(each2, each1);
     }
 }

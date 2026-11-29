@@ -309,7 +309,12 @@ pub struct ShapeContexts {
 /// the others (not seen yet) get a generous upper bound.
 const CONTEXT_BYTES: [usize; 6] = [32, 256, 256, 16, 64, 256];
 
-static CONTEXTS: Mutex<Option<[usize; 6]>> = Mutex::new(None);
+struct AllocatedContexts {
+    arrays: [usize; 6],
+    counts: [u32; 6],
+}
+
+static CONTEXTS: Mutex<Option<AllocatedContexts>> = Mutex::new(None);
 
 pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) -> HRESULT {
     if contexts.is_null() {
@@ -338,7 +343,10 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         std::ptr::addr_of_mut!((*contexts).arrays).write_unaligned(arrays);
         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
     }
-    *allocated = Some(arrays.map(|p| p as usize));
+    *allocated = Some(AllocatedContexts {
+        arrays: arrays.map(|p| p as usize),
+        counts,
+    });
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
@@ -350,10 +358,10 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
 
 pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
-        Some(arrays) => {
+        Some(allocated) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
             lock(&OVERLAP_STORE).clear();
-            arrays.iter().for_each(|&p| heap_free(p as *mut u8));
+            allocated.arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
         None => E_FAIL,
@@ -1010,11 +1018,88 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
     true
 }
 
-// The audio coprocessor.
+// The audio coprocessor (`ACP_COMMAND_TYPE` from Xbox AcpHal).
 
 const LOAD_FLOWGRAPH: u32 = 1;
 const REGISTER_MESSAGES: u32 = 2;
 const UNREGISTER_MESSAGES: u32 = 3;
+const START_FLOWGRAPH: u32 = 4;
+const UPDATE_SRC_CONTEXT: u32 = 9;
+const UPDATE_EQCOMP_CONTEXT: u32 = 10;
+const UPDATE_FILTVOL_CONTEXT: u32 = 11;
+const UPDATE_DMA_CONTEXT: u32 = 12;
+const UPDATE_PCM_CONTEXT: u32 = 13;
+const UPDATE_XMA_CONTEXT: u32 = 14;
+
+fn shape_command_name(command: u32) -> &'static str {
+    match command {
+        LOAD_FLOWGRAPH => "LOAD_SHAPE_FLOWGRAPH",
+        REGISTER_MESSAGES => "REGISTER_MESSAGE",
+        UNREGISTER_MESSAGES => "UNREGISTER_MESSAGE",
+        START_FLOWGRAPH => "START_FLOWGRAPH",
+        ENABLE_XMA => "ENABLE_XMA_CONTEXT",
+        ENABLE_XMAS => "ENABLE_XMA_CONTEXTS",
+        DISABLE_XMA => "DISABLE_XMA_CONTEXT",
+        DISABLE_XMAS => "DISABLE_XMA_CONTEXTS",
+        UPDATE_SRC_CONTEXT => "UPDATE_SRC_CONTEXT",
+        UPDATE_EQCOMP_CONTEXT => "UPDATE_EQCOMP_CONTEXT",
+        UPDATE_FILTVOL_CONTEXT => "UPDATE_FILTVOL_CONTEXT",
+        UPDATE_DMA_CONTEXT => "UPDATE_DMA_CONTEXT",
+        UPDATE_PCM_CONTEXT => "UPDATE_PCM_CONTEXT",
+        UPDATE_XMA_CONTEXT => "UPDATE_XMA_CONTEXT",
+        15 => "INCREMENT_DMA_WRITE_POINTER",
+        16 => "INCREMENT_DMA_READ_POINTER",
+        17 => "INCREMENT_PCM_WRITE_POINTER",
+        ADVANCE_XMA_READ => "INCREMENT_XMA_WRITE_BUFFER_OFFSET_READ",
+        19 => "UPDATE_XMA_READ_BUFFER",
+        20 => "UPDATE_ALL_CONTEXTS",
+        21 => "UPDATE_SRC_CONTEXTS",
+        22 => "UPDATE_EQCOMP_CONTEXTS",
+        23 => "UPDATE_FILTVOL_CONTEXTS",
+        24 => "UPDATE_DMA_READ_CONTEXTS",
+        25 => "UPDATE_DMA_WRITE_CONTEXTS",
+        26 => "UPDATE_PCM_CONTEXTS",
+        27 => "UPDATE_XMA_CONTEXTS",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Copies a single SHAPE context payload (`{ contextIndex, updateMask, contextData }`)
+/// from APU heap memory into the allocated SHAPE context array slot.
+fn update_shape_context(unit: usize, index: u32, src_apu: u32) {
+    if src_apu == 0 || unit >= CONTEXT_BYTES.len() {
+        return;
+    }
+    let size = CONTEXT_BYTES[unit];
+    let dst_base = {
+        let guard = lock(&CONTEXTS);
+        let Some(allocated) = guard.as_ref() else {
+            return;
+        };
+        if index >= allocated.counts[unit] || allocated.arrays[unit] == 0 {
+            return;
+        }
+        allocated.arrays[unit] + index as usize * size
+    };
+    let Some(src) = heap_bytes(src_apu, size) else {
+        return;
+    };
+    if unit == 4 {
+        let xma = xma();
+        if let Some(ctx) = xma.context(index) {
+            let _slot = lock(&xma.voices[index as usize]);
+            for (w, bytes) in src.as_chunks::<4>().0.iter().enumerate() {
+                ctx.set(w, u32::from_le_bytes(*bytes));
+            }
+            drop(_slot);
+            wake_decoder();
+        }
+    } else {
+        // SAFETY: `dst_base` is inside the live allocated SHAPE context array for `unit`
+        // with `index < counts[unit]`, and `src.len() == size`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_base as *mut u8, size) };
+    }
+}
 
 const FLOWGRAPH_COMPLETED: u32 = 0x02;
 const COMMAND_COMPLETED: u32 = 0x10;
@@ -1041,6 +1126,10 @@ struct State {
     capacity: usize,
     /// Messages lost to a full queue since the last one queued.
     dropped: u32,
+    /// Active flowgraph APU address & flags set by `LOAD_FLOWGRAPH`.
+    flowgraph_addr: u32,
+    flowgraph_flags: u32,
+    flowgraph_running: bool,
     since: Instant,
 }
 
@@ -1124,12 +1213,13 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     }
     state.post(DISCONNECTED, &[]);
     state.connected = false;
+    state.flowgraph_running = false;
     S_OK
 }
 
-/// Done at once: message registrations take effect, a flowgraph completes
-/// unprocessed, a command with an id is acknowledged, and its notification
-/// word is set.
+/// Done at once: message registrations, flowgraph load/start, XMA commands,
+/// and single-context updates take effect; commands with an id are
+/// acknowledged, and notification words are set.
 extern "system" fn submit(
     this: *mut Acp,
     command: u32,
@@ -1138,30 +1228,72 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
+    let word = |at: usize| -> Option<u32> {
+        // SAFETY: the command's data starts with these u32 fields.
+        (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
+    };
     static SEEN: AtomicU64 = AtomicU64::new(0);
     if command < 64 {
         let bit = 1u64 << command;
         if SEEN.load(Ordering::Relaxed) & bit == 0
             && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
         {
-            tracing::info!(command, "first coprocessor command of this kind");
+            tracing::info!(
+                command,
+                name = shape_command_name(command),
+                w0 = ?word(0),
+                "first coprocessor command of this kind"
+            );
         }
     }
-    let word = |at: usize| -> Option<u32> {
-        // SAFETY: the command's data starts with these u32 fields.
-        (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
-    };
     match command {
         REGISTER_MESSAGES => state(this).mask |= word(0).unwrap_or(0),
         UNREGISTER_MESSAGES => state(this).mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
+            let flags = word(0).unwrap_or(0);
             let flowgraph = word(1).unwrap_or(0);
-            state(this).post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            let mut st = state(this);
+            st.flowgraph_flags = flags;
+            st.flowgraph_addr = flowgraph;
+            st.flowgraph_running = true;
+            st.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+        }
+        START_FLOWGRAPH => {
+            let mut st = state(this);
+            st.flowgraph_running = true;
+            let flowgraph = if st.flowgraph_addr != 0 {
+                st.flowgraph_addr
+            } else {
+                word(0).unwrap_or(0)
+            };
+            st.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            drop(st);
+            let xma = xma();
+            if xma.active.iter().any(|w| w.load(Ordering::Relaxed) != 0) {
+                wake_decoder();
+            }
         }
         _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
+        UPDATE_SRC_CONTEXT => {
+            update_shape_context(0, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_EQCOMP_CONTEXT => {
+            update_shape_context(1, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_FILTVOL_CONTEXT => {
+            update_shape_context(2, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_DMA_CONTEXT => {
+            update_shape_context(3, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_PCM_CONTEXT => {
+            update_shape_context(5, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_XMA_CONTEXT => {
+            update_shape_context(4, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        // shortcut: pointer increments and batch context updates (15..=17, 19..=27)
+        // are logged once above and acknowledged without DSP graph execution.
         _ => {}
     }
     if id != 0 {
@@ -1213,6 +1345,9 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
             messages: VecDeque::new(),
             capacity: 0,
             dropped: 0,
+            flowgraph_addr: 0,
+            flowgraph_flags: 0,
+            flowgraph_running: false,
             since: Instant::now(),
         }),
     });
@@ -1852,6 +1987,238 @@ mod tests {
         ApuFree(ov_a);
         ApuFree(ov_b);
         ApuFree(input);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn shape_commands_2_through_7_and_context_updates_acknowledge_cleanly() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [4, 2, 2, 4, 4, 2],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+
+        let (mut notif_ptr, mut notif_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut notif_ptr, &mut notif_apu, 0x40, 16, 1), S_OK);
+        let (mut src_staging, mut src_staging_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut src_staging, &mut src_staging_apu, 32, 16, 1),
+            S_OK
+        );
+        // SAFETY: 32 bytes allocated for SRC context staging.
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(src_staging.cast::<u8>(), 32);
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (0xA0 + i) as u8;
+            }
+        }
+
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: just created.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.connect)(acp, 64, 64), S_OK);
+
+        let notif_word = |slot: usize| -> u32 {
+            // SAFETY: 0x40 bytes allocated at `notif_ptr` (16 u32s).
+            unsafe { notif_ptr.cast::<u32>().add(slot).read_volatile() }
+        };
+        let pop = || -> Option<Message> {
+            let mut msg = Message {
+                kind: 0,
+                dropped: 0,
+                usec: 0,
+                data: [0; 16],
+            };
+            (m.pop_message)(acp, &mut msg).then_some(msg)
+        };
+
+        // Command 2: REGISTER_MESSAGES (enable FLOWGRAPH_COMPLETED + COMMAND_COMPLETED).
+        let mask = FLOWGRAPH_COMPLETED | COMMAND_COMPLETED;
+        assert_eq!(
+            (m.submit)(
+                acp,
+                REGISTER_MESSAGES,
+                102,
+                u32::MAX,
+                (&raw const mask).cast(),
+                notif_apu,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(0), 1);
+        let msg = pop().expect("REGISTER_MESSAGES must post COMMAND_COMPLETED");
+        let (kind, cmd, id) = (
+            msg.kind,
+            u32::from_le_bytes(msg.data[0..4].try_into().unwrap()),
+            u64::from_le_bytes(msg.data[4..12].try_into().unwrap()),
+        );
+        assert_eq!((kind, cmd, id), (COMMAND_COMPLETED, REGISTER_MESSAGES, 102));
+
+        // Command 1 (LOAD_FLOWGRAPH) + Command 4 (START_FLOWGRAPH).
+        let fg_payload = [0x1u32, 0x0012_3400];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                LOAD_FLOWGRAPH,
+                101,
+                u32::MAX,
+                fg_payload.as_ptr().cast(),
+                notif_apu + 4,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(1), 1);
+        let fg_done = pop().expect("LOAD_FLOWGRAPH posts FLOWGRAPH_COMPLETED");
+        assert_eq!({ fg_done.kind }, FLOWGRAPH_COMPLETED);
+        assert_eq!(
+            u32::from_le_bytes(fg_done.data[0..4].try_into().unwrap()),
+            0x0012_3400
+        );
+        let ack = pop().expect("LOAD_FLOWGRAPH posts COMMAND_COMPLETED");
+        assert_eq!({ ack.kind }, COMMAND_COMPLETED);
+
+        assert_eq!(
+            (m.submit)(
+                acp,
+                START_FLOWGRAPH,
+                104,
+                u32::MAX,
+                std::ptr::null(),
+                notif_apu + 8,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(2), 1);
+        let start_fg = pop().expect("START_FLOWGRAPH posts FLOWGRAPH_COMPLETED");
+        assert_eq!({ start_fg.kind }, FLOWGRAPH_COMPLETED);
+        assert_eq!(
+            u32::from_le_bytes(start_fg.data[0..4].try_into().unwrap()),
+            0x0012_3400
+        );
+        let ack4 = pop().expect("START_FLOWGRAPH posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack4.data[0..4].try_into().unwrap()),
+            START_FLOWGRAPH
+        );
+
+        // Command 5 (ENABLE_XMA), 6 (ENABLE_XMAS), 7 (DISABLE_XMA), 8 (DISABLE_XMAS).
+        let enable_one = [0u32];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                ENABLE_XMA,
+                105,
+                u32::MAX,
+                enable_one.as_ptr().cast(),
+                notif_apu + 12,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(3), 1);
+        assert!(lock(&xma().voices[0]).is_some());
+        let ack5 = pop().expect("ENABLE_XMA posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack5.data[0..4].try_into().unwrap()),
+            ENABLE_XMA
+        );
+
+        let enable_mask = [0b110u32]; // voices 1 and 2
+        assert_eq!(
+            (m.submit)(
+                acp,
+                ENABLE_XMAS,
+                106,
+                u32::MAX,
+                enable_mask.as_ptr().cast(),
+                notif_apu + 16,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(4), 1);
+        assert!(lock(&xma().voices[1]).is_some() && lock(&xma().voices[2]).is_some());
+        let ack6 = pop().expect("ENABLE_XMAS posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack6.data[0..4].try_into().unwrap()),
+            ENABLE_XMAS
+        );
+
+        let disable_one = [0u32];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                DISABLE_XMA,
+                107,
+                u32::MAX,
+                disable_one.as_ptr().cast(),
+                notif_apu + 20,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(5), 1);
+        assert!(lock(&xma().voices[0]).is_none());
+        let ack7 = pop().expect("DISABLE_XMA posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack7.data[0..4].try_into().unwrap()),
+            DISABLE_XMA
+        );
+
+        assert_eq!(
+            (m.submit)(
+                acp,
+                DISABLE_XMAS,
+                108,
+                u32::MAX,
+                enable_mask.as_ptr().cast(),
+                0,
+            ),
+            S_OK
+        );
+        assert!(lock(&xma().voices[1]).is_none() && lock(&xma().voices[2]).is_none());
+        assert!(pop().is_some());
+
+        // Command 9 (UPDATE_SRC_CONTEXT): copies SRC context 2 from staging APU buffer.
+        let src_update = [2u32, 0x0f, src_staging_apu];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                UPDATE_SRC_CONTEXT,
+                109,
+                u32::MAX,
+                src_update.as_ptr().cast(),
+                0,
+            ),
+            S_OK
+        );
+        assert!(pop().is_some());
+        // SAFETY: SRC context 2 is at offset 2 * 32 in `request.arrays[0]`.
+        let copied = unsafe {
+            std::slice::from_raw_parts(request.arrays[0].cast::<u8>().add(2 * 32), 32)
+        };
+        assert_eq!(copied[0], 0xA0);
+        assert_eq!(copied[31], 0xBF);
+
+        // Command 3: UNREGISTER_MESSAGES suppresses COMMAND_COMPLETED but still writes notification.
+        let unreg = COMMAND_COMPLETED;
+        assert_eq!(
+            (m.submit)(
+                acp,
+                UNREGISTER_MESSAGES,
+                103,
+                u32::MAX,
+                (&raw const unreg).cast(),
+                notif_apu + 24,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(6), 1);
+        assert!(pop().is_none(), "COMMAND_COMPLETED was unregistered");
+
+        (m.release)(acp);
+        ApuFree(src_staging);
+        ApuFree(notif_ptr);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 }

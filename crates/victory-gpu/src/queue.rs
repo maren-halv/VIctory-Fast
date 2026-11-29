@@ -1304,7 +1304,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 19] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1320,7 +1320,20 @@ const METHODS: [(usize, *const ()); 15] = [
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
+    // SuspendX and ResumeX: nothing of ours runs between the title's
+    // submissions, so there is nothing to stop or start.
+    (21, object::ignore as *const ()), // 0xa8
+    (22, object::ignore as *const ()), // 0xb0
+    (34, object::ignore as *const ()), // 0x110 EnableLiveDebuggingX
+    (35, wait_x as *const ()),         // 0x118 WaitX
 ];
+
+/// WaitX: [`wait`] with top-of-pipe sync parameters.
+/// shortcut: the parameters (when in the pipe the wait takes hold) are
+/// ignored: our submissions run whole.
+extern "system" fn wait_x(this: This, fence: This, value: u64, _sync: *const u8) -> HRESULT {
+    wait(this, fence, value)
+}
 
 /// Newer titles' queues have two more methods before Signal, which moved
 /// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
@@ -1333,8 +1346,8 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+const fn queue_table(newer: bool) -> [*const (); 38] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1344,8 +1357,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1413,9 +1426,19 @@ mod tests {
     #[test]
     fn newer_queues_have_their_methods_two_slots_later() {
         let (old, new) = (queue_table(false), queue_table(true));
+        assert_eq!(old.len(), 38);
+        assert_eq!(new.len(), 38);
         assert_eq!(old[10], new[10]); // submission stays at 0x50
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
+        assert_eq!(old[21], object::ignore as *const ()); // SuspendX 0xa8
+        assert_eq!(old[22], object::ignore as *const ()); // ResumeX 0xb0
+        assert_eq!(new[23], object::ignore as *const ()); // SuspendX 0xb8
+        assert_eq!(new[24], object::ignore as *const ()); // ResumeX 0xc0
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
+        assert_eq!(old[34], object::ignore as *const ()); // EnableLiveDebuggingX 0x110
+        assert_eq!(new[36], object::ignore as *const ()); // EnableLiveDebuggingX 0x120
+        assert_eq!(old[35], wait_x as *const ()); // WaitX 0x118
+        assert_eq!(new[37], wait_x as *const ()); // WaitX 0x128
         assert_eq!(new[35], execute_x as *const ()); // 0x118
     }
 

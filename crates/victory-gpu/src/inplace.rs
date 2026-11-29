@@ -110,6 +110,28 @@ pub(crate) fn sections_on() -> bool {
 /// Default cap for address-opened heaps (`VICTORY_INPLACE_MB`, 4096 MiB).
 const DEFAULT_INPLACE_MB: u64 = 4096;
 
+/// Default bounded cap for `MEM_PRIVATE` `port 1` heaps (`VICTORY_INPLACE_PRIVATE_MB`,
+/// default `0` = opt-in only, because opening `OpenExistingHeapFromAddress1` on
+/// `MEM_PRIVATE` ranges pins working set and can bypass indirect-argument / card
+/// coherence unless explicitly requested).
+const DEFAULT_INPLACE_PRIVATE_MB: u64 = 0;
+
+fn resolve_private_most_bytes(env: Option<&str>) -> u64 {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_INPLACE_PRIVATE_MB)
+        .saturating_mul(1 << 20)
+}
+
+/// Maximum bytes pinned via bounded `MEM_PRIVATE` `OpenExistingHeapFromAddress1`
+/// regions (`VICTORY_INPLACE_PRIVATE_MB`, default `0` = disabled; set MiB to opt in).
+pub(crate) fn private_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("VICTORY_INPLACE_PRIVATE_MB").ok();
+        resolve_private_most_bytes(raw.as_deref())
+    })
+}
+
 /// The most title memory pinned in place at once via address-opened heaps, in
 /// bytes (`VICTORY_INPLACE_MB`, 1024): opening from an address locks pages into
 /// the PC's working set, also those the title never touched. Section heaps
@@ -1776,5 +1798,14 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn private_most_defaults_to_zero_and_respects_explicit_opt_in() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(resolve_private_most_bytes(None), 0);
+        assert_eq!(resolve_private_most_bytes(Some("0")), 0);
+        assert_eq!(resolve_private_most_bytes(Some("512")), 512 * MIB);
+        assert_eq!(resolve_private_most_bytes(Some("invalid")), 0);
     }
 }

@@ -97,6 +97,12 @@ fn build() -> [u8; 32] {
             "VICTORY_NATIVE_RT_ANYHIT",
             "VICTORY_NATIVE_RT_FILTER",
             "VICTORY_NATIVE_RT_FBT_TWOPASS",
+            "VICTORY_NATIVE_RT_TWO_PASS",
+            "VICTORY_NATIVE_RT_TWOPASS_STATE",
+            "VICTORY_NATIVE_RT_FNO_MODE",
+            "VICTORY_NATIVE_RT_MIRROR_TLAS",
+            "VICTORY_NATIVE_RT_FBT_SPLIT_MASK",
+            "VICTORY_NATIVE_RT_DXR_NORMALS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

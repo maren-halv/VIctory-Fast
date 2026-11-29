@@ -501,6 +501,24 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 /// leaves the file unread.
 static BAD_KEYS: OnceLock<RwLock<std::collections::HashSet<[u8; 16]>>> = OnceLock::new();
 
+/// Parses `warm-bad.txt`, returning only keys tagged with `fp=<current_fp>`.
+/// Legacy un-fingerprinted lines and entries from older translator/driver
+/// fingerprints are treated as stale so fixed or transient crashes retry under
+/// the VEH crash guard and exclusive single-threaded retry gate.
+fn parse_bad_keys(text: &str, current_fp: &str) -> std::collections::HashSet<[u8; 16]> {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let mut parts = l.split_whitespace();
+            let key = super::parse_key_hex(parts.next()?)?;
+            let matches_fp = parts
+                .find_map(|tok| tok.strip_prefix("fp="))
+                .is_some_and(|fp| fp == current_fp);
+            matches_fp.then_some(key)
+        })
+        .collect()
+}
+
 fn bad_keys_lock() -> &'static RwLock<std::collections::HashSet<[u8; 16]>> {
     BAD_KEYS.get_or_init(|| {
         if std::env::var_os("VICTORY_WARM_BAD").is_some_and(|v| v == "0") {
@@ -509,14 +527,11 @@ fn bad_keys_lock() -> &'static RwLock<std::collections::HashSet<[u8; 16]>> {
         let listed = super::library::folder()
             .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
             .unwrap_or_default();
-        RwLock::new(
-            listed
-                .lines()
-                .filter(|l| !l.trim_start().starts_with('#'))
-                .filter_map(|l| l.split_whitespace().next())
-                .filter_map(super::parse_key_hex)
-                .collect(),
-        )
+        if listed.is_empty() {
+            return RwLock::new(Default::default());
+        }
+        let fp = super::known::fingerprint();
+        RwLock::new(parse_bad_keys(&listed, &fp))
     })
 }
 
@@ -828,9 +843,10 @@ fn lost(slot: usize) {
     let known = bad_keys(|keys| !keys.insert(p.key));
     if !known && let Some(dir) = super::library::folder() {
         use std::io::Write;
+        let fp = super::known::fingerprint();
         let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("warm-bad.txt"));
         if let Ok(mut f) = file {
-            let _ = writeln!(f, "{key_str} ended the compiler in a run: {:?}", p.shaders);
+            let _ = writeln!(f, "{key_str} fp={fp} ended the compiler in a run: {:?}", p.shaders);
         }
     }
     p.made_state.store(STATE_FAILED, Ordering::Release);
@@ -1759,5 +1775,23 @@ mod tests {
         assert!(builder.is_pinned());
         let plain = Pending::new(Vec::new(), None, false);
         assert!(!plain.is_pinned());
+    }
+
+    #[test]
+    fn bad_list_parser_scopes_entries_by_fingerprint() {
+        let current = "4f29059c3f10c57b";
+        let text = "\
+# comment line
+043dcc8fc83223cdf38c6808c9452be1 exit code: 0xc0000005
+08b19027705fcd0beeb3126f68556067 fp=b00c3a6690f4d04c ended the compiler in a run: [vertex a]
+0b35ba99802065f7212b9de450d9ad0c fp=4f29059c3f10c57b ended the compiler in a run: [vertex b]
+not_a_valid_key fp=4f29059c3f10c57b
+";
+        let parsed = parse_bad_keys(text, current);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed.contains(&super::super::parse_key_hex("0b35ba99802065f7212b9de450d9ad0c").unwrap()));
+        // Legacy un-fingerprinted lines and older fingerprints are ignored as stale.
+        assert!(!parsed.contains(&super::super::parse_key_hex("043dcc8fc83223cdf38c6808c9452be1").unwrap()));
+        assert!(!parsed.contains(&super::super::parse_key_hex("08b19027705fcd0beeb3126f68556067").unwrap()));
     }
 }

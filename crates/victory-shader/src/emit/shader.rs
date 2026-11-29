@@ -88,13 +88,13 @@ pub const DXR_NORMALS_FALLBACK: u32 = 0x8000_8000;
 /// Instance-map words reserved per active TLAS slot in [`SLOT_DXR_NORMALS`].
 pub const DXR_NORMALS_TLAS_STRIDE: u32 = 16_384;
 /// Maximum concurrent active TLAS instance-map slots in [`SLOT_DXR_NORMALS`].
-pub const DXR_NORMALS_MAX_TLAS: u32 = 8;
+pub const DXR_NORMALS_MAX_TLAS: u32 = 64;
 /// First word of Region 1 (per-BLAS geometry offset table) in [`SLOT_DXR_NORMALS`].
 pub const DXR_NORMALS_GEOM_BASE: u32 = 1 + DXR_NORMALS_MAX_TLAS * DXR_NORMALS_TLAS_STRIDE;
 /// First word of Region 2 (packed octahedral triangle normals) in [`SLOT_DXR_NORMALS`].
-pub const DXR_NORMALS_DATA_BASE: u32 = 524_288;
-/// Total `u32` words in [`SLOT_DXR_NORMALS`] (64 MiB).
-pub const DXR_NORMALS_WORDS: u32 = 16_777_216;
+pub const DXR_NORMALS_DATA_BASE: u32 = 2_097_152;
+/// Total `u32` words in [`SLOT_DXR_NORMALS`] (128 MiB).
+pub const DXR_NORMALS_WORDS: u32 = 33_554_432;
 
 /// Packs an object-space triangle geometric normal `(nx, ny, nz)` into a 32-bit
 /// octahedral word matching `SLOT_DXR_NORMALS` (`0x8000_8000` -> `(0, 0, 1)`).

@@ -491,6 +491,57 @@ pub(crate) fn put_back_pages(pages: &[usize]) {
     }
 }
 
+/// Formats the last-faulting instruction pointer for a missed descriptor slot,
+/// identifying title-image offsets, external host DLLs (`module+rva`), and
+/// near-image trampoline/JIT stubs (such as `descriptor_sites` slabs).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn format_writer(rip: usize, base: usize, size: usize) -> String {
+    if rip == 0 {
+        return "not known (no fault on its block)".into();
+    }
+    if base != 0 && rip >= base && rip < base.saturating_add(size) {
+        return format!("title+{:#x}", rip - base);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleFileNameA, GetModuleHandleExA,
+        };
+        let mut module = std::ptr::null_mut();
+        // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` treats `rip` as an address
+        // to look up in the loader table without dereferencing it, and
+        // `UNCHANGED_REFCOUNT` avoids leaking a module reference.
+        let ok = unsafe {
+            GetModuleHandleExA(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                rip as *const u8,
+                &mut module,
+            )
+        };
+        if ok != 0 && !module.is_null() {
+            let mut buf = [0u8; 260];
+            // SAFETY: `module` is a valid loaded module handle and `buf` is writable.
+            let n = unsafe { GetModuleFileNameA(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if n > 0 && n <= buf.len() {
+                let path = String::from_utf8_lossy(&buf[..n]);
+                let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+                let off = rip.saturating_sub(module as usize);
+                return format!("{name}+{off:#x}");
+            }
+        }
+    }
+    if base != 0 {
+        let delta = (rip as isize).wrapping_sub(base as isize);
+        let abs = delta.unsigned_abs();
+        if abs < (2usize << 30) {
+            let sign = if delta < 0 { '-' } else { '+' };
+            return format!("{rip:#x} (trampoline/jit, title{sign}{abs:#x})");
+        }
+    }
+    format!("{rip:#x} (not the title's)")
+}
+
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
 pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
@@ -517,13 +568,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     {
         let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
         let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-        let writer = if rip >= base && rip < base + size {
-            format!("title+{:#x}", rip - base)
-        } else if rip != 0 {
-            format!("{rip:#x} (not the title's)")
-        } else {
-            "not known (no fault on its block)".into()
-        };
+        let writer = format_writer(rip, base, size);
         {
             let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
             *by.entry(writer.clone()).or_default() += 1;
@@ -541,15 +586,17 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     let _ = (handle, n);
 }
 
-/// The runtime's own `memcpy`, `memmove`, and `memset` ([`import`]).
-static REAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// The runtime's own memory copy/fill imports ([`import`]):
+/// `[0]` memcpy, `[1]` memmove, `[2]` memset, `[3]` memcpy_s, `[4]` memmove_s,
+/// `[5]` RtlCopyMemory, `[6]` RtlMoveMemory, `[7]` RtlFillMemory, `[8]` RtlZeroMemory.
+static REAL: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
 /// Since the last line: the title's copies/fills into the marked heap, slots they marked.
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Whether `memcpy`/`memmove`/`memset` imports are hooked with a fast range filter
-/// (`dst.wrapping_sub(start) < len`) to bulk-mark touched slots via [`mark_range`]
-/// (`VICTORY_PORT_DESCRIPTORS_MEMCPY=0` disables; default ON).
+/// Whether `memcpy`/`memmove`/`memset` (and `*_s`/`Rtl*Memory`) imports are hooked
+/// with a fast range filter (`dst.wrapping_sub(start) < len`) to bulk-mark touched
+/// slots via [`mark_range`] (`VICTORY_PORT_DESCRIPTORS_MEMCPY=0` disables; default ON).
 fn hook_memcpy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -559,12 +606,21 @@ fn hook_memcpy() -> bool {
 
 /// What the title's import of `name` (bound to `address`) is bound to: with
 /// `VICTORY_PORT_DESCRIPTORS=1` (and unless `VICTORY_PORT_DESCRIPTORS_MEMCPY=0`),
-/// its `memcpy`, `memmove`, and `memset` bulk-mark touched descriptor-heap slots.
+/// its memory copy/fill imports bulk-mark touched descriptor-heap slots.
 pub fn import(name: &str, address: usize) -> usize {
+    if address == 0 {
+        return address;
+    }
     let (which, ours) = match name {
         "memcpy" => (0, copy as *const () as usize),
         "memmove" => (1, shift as *const () as usize),
         "memset" => (2, fill as *const () as usize),
+        "memcpy_s" => (3, copy_s as *const () as usize),
+        "memmove_s" => (4, shift_s as *const () as usize),
+        "RtlCopyMemory" => (5, rtl_copy as *const () as usize),
+        "RtlMoveMemory" => (6, rtl_move as *const () as usize),
+        "RtlFillMemory" => (7, rtl_fill as *const () as usize),
+        "RtlZeroMemory" => (8, rtl_zero as *const () as usize),
         _ => return address,
     };
     if !on() || !hook_memcpy() {
@@ -576,6 +632,10 @@ pub fn import(name: &str, address: usize) -> usize {
 
 type Copy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8;
 type Fill = unsafe extern "system-unwind" fn(*mut u8, i32, usize) -> *mut u8;
+type CopyS = unsafe extern "system-unwind" fn(*mut u8, usize, *const u8, usize) -> i32;
+type RtlCopy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize);
+type RtlFill = unsafe extern "system-unwind" fn(*mut u8, usize, u8);
+type RtlZero = unsafe extern "system-unwind" fn(*mut u8, usize);
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, by the function it asked for.
@@ -592,6 +652,45 @@ unsafe extern "system-unwind" fn fill(to: *mut u8, val: i32, n: usize) -> *mut u
     unsafe { filled(to, val, n, REAL[2].load(Relaxed)) }
 }
 
+unsafe extern "system-unwind" fn copy_s(to: *mut u8, dstsz: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: the title's memcpy_s, by the function it asked for.
+    unsafe { copied_s(to, dstsz, from, n, REAL[3].load(Relaxed), true) }
+}
+
+unsafe extern "system-unwind" fn shift_s(to: *mut u8, dstsz: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: the title's memmove_s, by the function it asked for.
+    unsafe { copied_s(to, dstsz, from, n, REAL[4].load(Relaxed), false) }
+}
+
+unsafe extern "system-unwind" fn rtl_copy(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: the title's RtlCopyMemory, by the function it asked for.
+    unsafe { rtl_copied(to, from, n, REAL[5].load(Relaxed)) }
+}
+
+unsafe extern "system-unwind" fn rtl_move(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: the title's RtlMoveMemory, by the function it asked for.
+    unsafe { rtl_copied(to, from, n, REAL[6].load(Relaxed)) }
+}
+
+unsafe extern "system-unwind" fn rtl_fill(to: *mut u8, n: usize, val: u8) {
+    // SAFETY: the title's RtlFillMemory, by the function it asked for.
+    unsafe { rtl_filled(to, n, val, REAL[7].load(Relaxed)) }
+}
+
+unsafe extern "system-unwind" fn rtl_zero(to: *mut u8, n: usize) {
+    // SAFETY: the title's RtlZeroMemory, by the function it asked for.
+    unsafe { rtl_zeroed(to, n, REAL[8].load(Relaxed)) }
+}
+
+#[inline]
+fn note_marked_copy(to: *mut u8, n: usize) {
+    let marked = mark_range(to as u64, n);
+    if marked > 0 {
+        COPIES[0].fetch_add(1, Relaxed);
+        COPIES[1].fetch_add(marked as u64, Relaxed);
+    }
+}
+
 /// # Safety
 /// `real` copies as `memcpy` does; the rest are the title's.
 #[inline]
@@ -600,11 +699,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
     let real: Copy = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, from, n) };
-    let marked = mark_range(to as u64, n);
-    if marked > 0 {
-        COPIES[0].fetch_add(1, Relaxed);
-        COPIES[1].fetch_add(marked as u64, Relaxed);
-    }
+    note_marked_copy(to, n);
     out
 }
 
@@ -616,12 +711,57 @@ unsafe fn filled(to: *mut u8, val: i32, n: usize, real: usize) -> *mut u8 {
     let real: Fill = unsafe { std::mem::transmute(real) };
     // SAFETY: by the caller.
     let out = unsafe { real(to, val, n) };
-    let marked = mark_range(to as u64, n);
-    if marked > 0 {
-        COPIES[0].fetch_add(1, Relaxed);
-        COPIES[1].fetch_add(marked as u64, Relaxed);
-    }
+    note_marked_copy(to, n);
     out
+}
+
+/// # Safety
+/// `real` copies as `memcpy_s`/`memmove_s` does; the rest are the title's.
+#[inline]
+unsafe fn copied_s(to: *mut u8, dstsz: usize, from: *const u8, n: usize, real: usize, zero_on_err: bool) -> i32 {
+    // SAFETY: the host's function, noted by `import` before the title ran.
+    let real: CopyS = unsafe { std::mem::transmute(real) };
+    // SAFETY: by the caller.
+    let rc = unsafe { real(to, dstsz, from, n) };
+    if rc == 0 {
+        note_marked_copy(to, n);
+    } else if zero_on_err && !to.is_null() && dstsz > 0 {
+        note_marked_copy(to, dstsz);
+    }
+    rc
+}
+
+/// # Safety
+/// `real` copies as `RtlCopyMemory`/`RtlMoveMemory` does; the rest are the title's.
+#[inline]
+unsafe fn rtl_copied(to: *mut u8, from: *const u8, n: usize, real: usize) {
+    // SAFETY: the host's function, noted by `import` before the title ran.
+    let real: RtlCopy = unsafe { std::mem::transmute(real) };
+    // SAFETY: by the caller.
+    unsafe { real(to, from, n) };
+    note_marked_copy(to, n);
+}
+
+/// # Safety
+/// `real` fills as `RtlFillMemory` does; the rest are the title's.
+#[inline]
+unsafe fn rtl_filled(to: *mut u8, n: usize, val: u8, real: usize) {
+    // SAFETY: the host's function, noted by `import` before the title ran.
+    let real: RtlFill = unsafe { std::mem::transmute(real) };
+    // SAFETY: by the caller.
+    unsafe { real(to, n, val) };
+    note_marked_copy(to, n);
+}
+
+/// # Safety
+/// `real` zeroes as `RtlZeroMemory` does; the rest are the title's.
+#[inline]
+unsafe fn rtl_zeroed(to: *mut u8, n: usize, real: usize) {
+    // SAFETY: the host's function, noted by `import` before the title ran.
+    let real: RtlZero = unsafe { std::mem::transmute(real) };
+    // SAFETY: by the caller.
+    unsafe { real(to, n) };
+    note_marked_copy(to, n);
 }
 
 /// Marks slot `slot` of the marked heap (in it: checked by the caller) using
@@ -890,5 +1030,65 @@ mod tests {
         // Very next frame after last ask (`frame - 32 + 1`) is immediately due!
         assert!(ask_due(frame - 32 + 1));
         let_go(start);
+    }
+
+    #[test]
+    fn extended_copy_fill_wrappers_and_writer_formatting_work() {
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heap = vec![0u8; 200 * 32];
+        let start = heap.as_mut_ptr() as u64;
+        assert!(adopt_now(start, 200));
+
+        unsafe extern "system-unwind" fn fake_memcpy_s(dst: *mut u8, dstsz: usize, src: *const u8, count: usize) -> i32 {
+            if count > dstsz {
+                // SAFETY: test-owned slice.
+                unsafe { std::ptr::write_bytes(dst, 0, dstsz) };
+                return 34; // ERANGE
+            }
+            // SAFETY: test-owned slices.
+            unsafe { std::ptr::copy_nonoverlapping(src, dst, count) };
+            0
+        }
+        unsafe extern "system-unwind" fn fake_rtl_copy(dst: *mut u8, src: *const u8, n: usize) {
+            // SAFETY: test-owned slices.
+            unsafe { std::ptr::copy_nonoverlapping(src, dst, n) };
+        }
+        unsafe extern "system-unwind" fn fake_rtl_fill(dst: *mut u8, n: usize, val: u8) {
+            // SAFETY: test-owned slice.
+            unsafe { std::ptr::write_bytes(dst, val, n) };
+        }
+        unsafe extern "system-unwind" fn fake_rtl_zero(dst: *mut u8, n: usize) {
+            // SAFETY: test-owned slice.
+            unsafe { std::ptr::write_bytes(dst, 0, n) };
+        }
+
+        let payload = [0x55u8; 64];
+        // SAFETY: valid test pointers into `heap` and `payload`.
+        unsafe {
+            assert_eq!(
+                copied_s((start + 2 * 32) as *mut u8, 64, payload.as_ptr(), 64, fake_memcpy_s as *const () as usize, true),
+                0
+            );
+            // Error path in memcpy_s zeroes dst[..dstsz] and marks those slots.
+            assert_ne!(
+                copied_s((start + 10 * 32) as *mut u8, 32, payload.as_ptr(), 64, fake_memcpy_s as *const () as usize, true),
+                0
+            );
+            rtl_copied((start + 20 * 32) as *mut u8, payload.as_ptr(), 64, fake_rtl_copy as *const () as usize);
+            rtl_filled((start + 30 * 32) as *mut u8, 32, 0xCC, fake_rtl_fill as *const () as usize);
+            rtl_zeroed((start + 40 * 32) as *mut u8, 96, fake_rtl_zero as *const () as usize);
+        }
+        assert_eq!(take(start).unwrap(), [(2, 2), (10, 1), (20, 2), (30, 1), (40, 3)]);
+        let_go(start);
+
+        // Writer formatting: unknown, title+rva, near-image trampoline/JIT, and loaded module+rva.
+        assert_eq!(format_writer(0, 0x1_4000_0000, 0x1000_0000), "not known (no fault on its block)");
+        assert_eq!(format_writer(0x1_4000_1234, 0x1_4000_0000, 0x1000_0000), "title+0x1234");
+        let tramp = format_writer(0x7ffd_07b4_01f0, 0x7ffd_07bb_0000, 0x1000_0000);
+        assert!(tramp.contains("trampoline/jit") && tramp.contains("-0x6fe10"), "got {tramp}");
+        let self_fn = format_writer as *const () as usize;
+        let resolved = format_writer(self_fn, 0x1_4000_0000, 0x1000);
+        assert!(resolved.contains("+0x") && !resolved.contains("not the title's"), "got {resolved}");
     }
 }

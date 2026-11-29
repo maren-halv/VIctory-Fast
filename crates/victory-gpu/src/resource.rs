@@ -379,6 +379,18 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// Frame number when this twin was last accessed for UAV creation or bind,
+    /// used by `let_go_idle()` to evict idle twins untouched for `>= 600` frames.
+    pub(crate) last_uav_frame: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+impl Twin {
+    /// Stamps `last_uav_frame` on actual UAV bind / view creation (NOT on DSV/SRV checks).
+    pub(crate) fn note_uav_use(&self) {
+        self.last_uav_frame
+            .store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(windows)]
@@ -404,13 +416,106 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The colour twin of title texture `this`, if it has one.
+/// The colour twin of title texture `this`, if one has already been lazily
+/// allocated on a UAV access. Does NOT allocate on DSV/SRV/copy checks so depth
+/// textures never bound as UAVs pay zero twin VRAM.
 #[cfg(windows)]
 pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if !depth_and_unordered(this) {
         return None;
     }
-    hosted(this, true).and_then(|made| made.1)
+    let r = resource(this);
+    if !r.host.has_twin.load(Acquire) {
+        r.host.depth_written.store(true, Relaxed);
+        return None;
+    }
+    let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
+    let twin = made.as_ref()?.1.as_ref()?;
+    note_used(r);
+    Some(std::sync::Arc::clone(twin))
+}
+
+/// Lazily allocates (or returns the existing) colour twin for a depth+UAV
+/// texture on first UAV bind / `CreateUnorderedAccessView`, updating
+/// `last_uav_frame` and dropping any raced duplicate outside locks (`ST-8`).
+#[cfg(windows)]
+fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    if !depth_and_unordered(this) {
+        return None;
+    }
+    let r = resource(this);
+    // Ensure primary depth texture exists first.
+    if !r.host.has_made.load(Acquire) {
+        hosted(this, true)?;
+    }
+    if r.host.has_twin.load(Acquire) {
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, Some(t))) = made.as_ref() {
+            t.last_uav_frame.store(crate::frame::current(), Relaxed);
+            note_used(r);
+            return Some(std::sync::Arc::clone(t));
+        }
+    }
+    if r.host.twin_refused.load(Relaxed) {
+        return None;
+    }
+    let depth_tex = {
+        let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
+        let (host, existing) = made.as_ref()?;
+        if let Some(t) = existing {
+            t.last_uav_frame.store(crate::frame::current(), Relaxed);
+            note_used(r);
+            return Some(std::sync::Arc::clone(t));
+        }
+        host.texture.clone()
+    };
+    let Some(new_twin) = twin_texture(&r.desc, &depth_tex) else {
+        r.host.twin_refused.store(true, Relaxed);
+        return None;
+    };
+    let frame = crate::frame::current();
+    new_twin.last_uav_frame.store(frame, Relaxed);
+    if r.host.depth_written.load(Relaxed) {
+        // Depth texture was already cleared/rendered before lazy twin creation:
+        // mark bit 1 (twin behind depth) so first UAV use syncs depth -> twin.
+        new_twin.behind.store(2, Relaxed);
+    }
+    let mut discard: Option<std::sync::Arc<Twin>> = None;
+    let chosen = {
+        let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
+        match made.as_mut() {
+            None => {
+                discard = Some(new_twin);
+                None
+            }
+            Some((_, slot)) => match slot {
+                Some(existing) => {
+                    existing.last_uav_frame.store(frame, Relaxed);
+                    discard = Some(new_twin);
+                    Some(std::sync::Arc::clone(existing))
+                }
+                None => {
+                    *slot = Some(std::sync::Arc::clone(&new_twin));
+                    r.host.has_twin.store(true, Release);
+                    Some(new_twin)
+                }
+            },
+        }
+    };
+    // Drop any raced duplicate strictly outside `r.host.made` lock (ST-8).
+    drop(discard);
+    if chosen.is_some() {
+        note_used(r);
+        active_targets_insert(this as usize);
+        tracing::debug!(
+            resource = ?this,
+            desc = ?r.desc,
+            "lazily created depth UAV twin"
+        );
+    }
+    chosen
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -418,22 +523,25 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
 pub(crate) fn twin_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if !depth_and_unordered(this) {
         return None;
     }
     let r = resource(this);
-    if r.host.has_made.load(std::sync::atomic::Ordering::Acquire) {
+    if r.host.has_twin.load(Acquire) {
         let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, twin)) = made.as_ref() {
+        if let Some((_, Some(t))) = made.as_ref() {
+            t.last_uav_frame.store(crate::frame::current(), Relaxed);
             note_used(r);
-            // SAFETY: as in `host_resource`: the twin lives as long as the host
-            // copy, which a depth texture keeps until the title releases it.
-            return twin.as_ref().map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) });
+            // SAFETY: as in `host_resource`: the twin stays in `r.host.made`
+            // (its `last_uav_frame` was just stamped, so idle eviction cannot
+            // reclaim it until >= 600 frames pass with zero COM references).
+            return Some(unsafe { &*std::ptr::from_ref(&t.colour.texture) });
         }
     }
-    let (_, twin) = hosted(this, true)?;
-    // SAFETY: as above.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    let twin = ensure_twin(this)?;
+    // SAFETY: `twin` is installed in `r.host.made` with `last_uav_frame == current`.
+    Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -442,23 +550,24 @@ pub(crate) fn twin_resource<'a>(
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
     if !depth_and_unordered(this) {
         return None;
     }
     let r = resource(this);
-    if r.host.has_made.load(std::sync::atomic::Ordering::Acquire) {
+    if r.host.has_twin.load(Acquire) {
         let made = r.host.made.read().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, twin)) = made.as_ref() {
+        if let Some((_, Some(t))) = made.as_ref() {
+            t.last_uav_frame.store(crate::frame::current(), Relaxed);
             note_used(r);
             // SAFETY: as in `twin_resource`.
-            return twin
+            return t
+                .plane
                 .as_ref()
-                .and_then(|t| t.plane.as_ref())
                 .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) });
         }
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = ensure_twin(this)?;
     // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
@@ -617,6 +726,7 @@ fn twin_texture(
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
         plane,
+        last_uav_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
     }))
 }
 
@@ -876,21 +986,73 @@ pub(crate) extern "system" fn allocation_info(
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
-#[repr(C)]
+/// The newer description: the plain one's fields, then a sampler feedback
+/// mip region (width, height, depth) straight after the last of them, where
+/// the plain one has its padding: 64 bytes, not the plain one's 56 and 12
+/// more. (Laid out as 72, every description after the first in an array was
+/// read 8 bytes further off than the one before.)
+#[repr(C, align(8))]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    fields: [u8; RESOURCE_DESC_FIELDS],
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+/// The bytes of a description before its trailing padding.
+const RESOURCE_DESC_FIELDS: usize = 52;
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
-/// Where one resource goes in [`allocation_info2`]'s placement.
+impl ResourceDesc1 {
+    /// The plain description this one starts with.
+    pub(crate) fn plain(&self) -> ResourceDesc {
+        let mut desc = std::mem::MaybeUninit::<ResourceDesc>::zeroed();
+        // SAFETY: the fields are the plain description's first 52 bytes, the
+        // rest of it padding (zeroed); every bit pattern the title can pass
+        // is read as the plain one is read from its own memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.fields.as_ptr(),
+                desc.as_mut_ptr().cast::<u8>(),
+                RESOURCE_DESC_FIELDS,
+            );
+            desc.assume_init()
+        }
+    }
+}
+
+/// Where one resource goes in [`allocation_info1`]/[`allocation_info2`]'s placement.
 #[repr(C)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
     size: u64,
+}
+
+/// Device method 0x2f8 (`ID3D12Device4`): [`allocation_info`], also telling
+/// where each resource goes.
+#[allow(dead_code)]
+pub(crate) extern "system" fn allocation_info1(
+    out: *mut AllocationInfo,
+    _: This,
+    _visible: u32,
+    count: u32,
+    descs: *const ResourceDesc,
+    each: *mut AllocationInfo1,
+) -> *mut AllocationInfo {
+    let descs = if descs.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the title passes `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    let total = place(descs.iter(), |i, info| {
+        if !each.is_null() {
+            // SAFETY: the title passes room for `count` entries.
+            unsafe { each.add(i).write(info) };
+        }
+    });
+    // SAFETY: the caller passes room for the value.
+    unsafe { out.write(total) };
+    out
 }
 
 /// Device method 0x360 (`ID3D12Device8`): [`allocation_info`] for newer
@@ -909,7 +1071,8 @@ pub(crate) extern "system" fn allocation_info2(
         // SAFETY: the title passes `count` descriptions.
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let plain: Vec<ResourceDesc> = descs.iter().map(ResourceDesc1::plain).collect();
+    let total = place(plain.iter(), |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -1279,9 +1442,21 @@ struct Hosted {
     made: std::sync::RwLock<Option<Made>>,
     /// Lock-free mirror of `made.is_some()` for [`host_waits`] and sweep scans.
     has_made: std::sync::atomic::AtomicBool,
-    /// The state and clear value the title created the texture with.
+    /// Lock-free mirror of `made.as_ref().is_some_and(|m| m.1.is_some())`.
+    has_twin: std::sync::atomic::AtomicBool,
+    /// True if `twin_texture()` declined to create a twin (unsupported format/MSAA/env).
+    twin_refused: std::sync::atomic::AtomicBool,
+    /// True if this depth+UAV texture was cleared/rendered before its twin existed.
+    depth_written: std::sync::atomic::AtomicBool,
+    /// Last frame on which this RT/DSV/UAV resource was bound, cleared, copied, or viewed.
+    last_bound_frame: std::sync::atomic::AtomicU64,
+    /// Monotonic creation sequence among `!fills` target resources (for overwrite detection).
+    created_seq: u64,
+    /// The state and clear value the title created the texture with (or hinted
+    /// by its first `ClearRenderTargetView`/`ClearDepthStencilView` before lazy
+    /// host creation, avoiding D3D12 `id=820` clear-value mismatch warnings).
     state: u32,
-    clear: Option<[u32; 5]>,
+    clear: std::sync::Mutex<Option<[u32; 5]>>,
     /// When the host copy was last asked for (`crate::host::moment`),
     /// updated on read/create hits.
     used: std::sync::atomic::AtomicU64,
@@ -1328,23 +1503,45 @@ pub(crate) fn held_only() -> bool {
     *ON.get_or_init(|| parse_held_only(std::env::var("VICTORY_HELD_LEVELS").ok().as_deref()))
 }
 
-/// Pure policy selecting Path B (Tier-2 `CreateReservedResource`) vs Path A
-/// (`VICTORY_HELD_LEVELS` committed/pooled copy): readable, non-aliased 2D
-/// placed single-layer mipmapped filled textures `>= floor_bytes` that are
-/// partially mapped/streamed (`partly`) use Tier-2 reserved resources, while
-/// fully-committed mip-0 textures and smaller/non-tiled textures use Path A.
+/// Whether DXGI format `format` (already normalized via [`pc_format`]) is a
+/// block-compressed BC1..BC7 format eligible for Tier-2 tiled residency.
 #[cfg(any(windows, test))]
+fn is_bcn_format(format: u32) -> bool {
+    // BC1 (70..=72), BC2 (73..=75), BC3 (76..=78), BC4 (79..=81),
+    // BC5 (82..=84), BC6H (94..=96), BC7 (97..=99).
+    matches!(format, 70..=84 | 94..=99)
+}
+
+/// Pure policy selecting Path B (Tier-2 `CreateReservedResource`) vs Path A
+/// (`VICTORY_HELD_LEVELS` committed/pooled copy): ONLY large static BCn 2D
+/// placed single-layer mipmapped filled textures (`>= 2 MiB`, `>= 1024x1024`)
+/// that are partially mapped/streamed (`partly`) use Tier-2 reserved resources.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
 fn should_use_tiled(
     shape_fits: bool,
     placed: bool,
     tiles_on: bool,
     readable: bool,
+    is_bcn: bool,
+    width: u64,
+    height: u32,
     bytes: u64,
     floor_bytes: u64,
     is_alias: bool,
     partly: bool,
 ) -> bool {
-    shape_fits && placed && tiles_on && readable && bytes >= floor_bytes && !is_alias && partly
+    let min_dim = crate::tiles::TILED_MIN_DIM;
+    shape_fits
+        && placed
+        && tiles_on
+        && readable
+        && is_bcn
+        && width >= u64::from(min_dim)
+        && height >= min_dim
+        && bytes >= floor_bytes
+        && !is_alias
+        && partly
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1390,22 +1587,13 @@ fn video_memory_percent() -> u64 {
     pct
 }
 
-/// Pure threshold logic for [`over_cap`]: skips top mips so neither side passes
-/// `set` (0: uncapped) or the VRAM-pressure safety net (uncapped below 93 %,
-/// 1024 at 93..96 %, 512 at 96..98 %, 256 at 98 %+).
+/// Pure threshold logic for [`over_cap`]: ST-1 forbids automatic dimension
+/// clamping (zero 512 px clamping or dropping mip 0 on visible textures). Only
+/// an explicit non-zero `VICTORY_TEXTURE_MAX` override caps dimensions.
 #[cfg(any(windows, test))]
-fn over_cap_for(desc: &ResourceDesc, set: Option<u64>, vram_pct: u64) -> u32 {
-    if set == Some(0) {
+fn over_cap_for(desc: &ResourceDesc, set: Option<u64>, _vram_pct: u64) -> u32 {
+    let Some(max) = set.filter(|&limit| limit > 0) else {
         return 0;
-    }
-    let max = match set {
-        Some(limit) => limit,
-        None => match vram_pct {
-            0..93 => return 0,
-            93..96 => 1024,
-            96..98 => 512,
-            _ => 256,
-        },
     };
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
@@ -1622,6 +1810,115 @@ fn active_filled_remove(addr: usize) {
         m.lock().unwrap_or_else(|e| e.into_inner()).remove(addr);
     }
 }
+
+/// Compact set of currently-made `!fills` (RT/DSV/UAV) resources so
+/// `let_go_idle()` inspects only ~800 live targets for lazy depth-twin and
+/// 4-guard placed-RT reclamation without scanning 100k+ `TEXTURES` entries.
+/// Lock ordering: always acquire `r.host.made` BEFORE `ACTIVE_TARGETS`.
+#[cfg(windows)]
+static ACTIVE_TARGETS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static TARGET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn active_targets_insert(addr: usize) {
+    ACTIVE_TARGETS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr);
+}
+
+#[cfg(windows)]
+fn active_targets_remove(addr: usize) {
+    if let Some(m) = ACTIVE_TARGETS.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).remove(&addr);
+    }
+}
+
+/// Idle frame threshold for depth UAV twin reclamation (`~15–20 s`).
+#[cfg(any(windows, test))]
+const TWIN_IDLE_FRAMES: u64 = 600;
+
+/// Idle frame threshold for 4-guard dead/unmapped placed-RT reclamation (`~30 s`).
+#[cfg(any(windows, test))]
+const PLACED_RT_IDLE_FRAMES: u64 = 900;
+
+/// Pure guard for idle depth-twin reclamation: requires `>= min_idle_frames`
+/// since last UAV access, `Arc::strong_count == 1`, and zero extra COM refs on
+/// both colour and depth-plane twin resources.
+#[cfg(any(windows, test))]
+fn twin_evictable(
+    has_twin: bool,
+    last_uav_frame: u64,
+    current_frame: u64,
+    arc_strong: usize,
+    colour_refs: u32,
+    plane_refs: Option<u32>,
+    min_idle_frames: u64,
+) -> bool {
+    has_twin
+        && current_frame.saturating_sub(last_uav_frame) >= min_idle_frames
+        && arc_strong == 1
+        && colour_refs == 1
+        && plane_refs.is_none_or(|r| r == 1)
+}
+
+/// Pure 4-guard predicate for dead/unmapped placed-RT/DSV reclamation:
+/// (1) placed backing AND guest VA range is unmapped or overwritten by a newer placed resource;
+/// (2) not bound for `>= min_idle_frames` (900 frames);
+/// (3) `Arc::strong_count == 1` in registry;
+/// (4) `host::references() == 1` (zero in-flight command lists or live views), including any twin.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn placed_rt_evictable(
+    is_placed: bool,
+    unmapped_or_overwritten: bool,
+    last_bound_frame: u64,
+    current_frame: u64,
+    arc_strong: usize,
+    host_refs: u32,
+    twin_ok: bool,
+    min_idle_frames: u64,
+) -> bool {
+    is_placed
+        && unmapped_or_overwritten
+        && current_frame.saturating_sub(last_bound_frame) >= min_idle_frames
+        && arc_strong == 1
+        && host_refs == 1
+        && twin_ok
+}
+
+#[cfg(any(windows, test))]
+fn is_placed_backing(backing: &Backing) -> bool {
+    matches!(backing, Backing::Placed { .. } | Backing::Address(_))
+}
+
+/// Returns true if any live target in `spans` (`(va, end, seq, addr)`) has a
+/// strictly newer `seq` and overlaps `[va, end)`.
+#[cfg(any(windows, test))]
+fn range_overwritten_by_newer(
+    va: u64,
+    end: u64,
+    seq: u64,
+    addr: usize,
+    spans: &[(u64, u64, u64, usize)],
+) -> bool {
+    if va == 0 || end <= va {
+        return false;
+    }
+    spans
+        .iter()
+        .any(|&(o_va, o_end, o_seq, o_addr)| o_addr != addr && o_seq > seq && o_va < end && va < o_end)
+}
+
+/// Telemetry counters: `[0]` idle depth twins evicted, `[1]` twin bytes evicted,
+/// `[2]` dead placed RTs evicted, `[3]` placed RT bytes evicted.
+#[cfg(windows)]
+static TARGET_SWEEP_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Ledger of placed textures clamped by `over_cap` (`host.base > unclamped`)
 /// so they re-promote to full resolution once VRAM pressure subsides.
@@ -1856,15 +2153,17 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
-/// texture leaves the table before it is freed. Uses `RwLock<HashMap>` +
-/// lock-free `TARGETS_COUNT` and `TARGETS_EPOCH` so 99.9% of non-aliased
-/// reads take zero locks (`CPU-21`, `CPU-28`).
+/// texture leaves the table before it is freed. Several can lie at one
+/// address (the title makes a second before it lets the first go): the
+/// newest is the one shown, and one leaving takes only itself. Uses
+/// `RwLock<HashMap>` + lock-free `TARGETS_COUNT` and `TARGETS_EPOCH` so
+/// 99.9% of non-aliased reads take zero locks (`CPU-21`, `CPU-28`).
 #[cfg(windows)]
 static TARGETS_AT: std::sync::LazyLock<
     std::sync::RwLock<
         std::collections::HashMap<
             u64,
-            usize,
+            Vec<usize>,
             std::hash::BuildHasherDefault<crate::host::AddressHash>,
         >,
     >,
@@ -2063,7 +2362,7 @@ pub(crate) fn relaxed_alias_target(
     let (other, o_fmt) = {
         const DEPTH: u32 = 0x2;
         let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
-        let other = *targets.get(&address)? as This;
+        let other = *targets.get(&address)?.last()? as This;
         let o = resource(other);
         let same = one(&o.desc)
             && o.desc.dimension == d.dimension
@@ -2140,7 +2439,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     // Under the table's shared read lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let cur_epoch = TARGETS_EPOCH.0.load(Acquire);
-    let Some(&other_addr) = targets.get(&(r.data() as u64)) else {
+    let Some(&other_addr) = targets.get(&(r.data() as u64)).and_then(|all| all.last()) else {
         r.host.no_alias_epoch.store(cur_epoch, Relaxed);
         return None;
     };
@@ -2223,6 +2522,12 @@ fn note_used(r: &Resource) {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
+    if !fills(&r.desc) {
+        let frame = crate::frame::current();
+        if r.host.last_bound_frame.load(Relaxed) != frame {
+            r.host.last_bound_frame.store(frame, Relaxed);
+        }
+    }
     if r.host.unmapped_since.load(Relaxed) != 0 {
         r.host.unmapped_since.store(0, Relaxed);
     }
@@ -2237,6 +2542,12 @@ fn note_used_host(r: &Resource, host: &HostTexture) {
     let now = crate::host::moment();
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
+    }
+    if !host.filled {
+        let frame = crate::frame::current();
+        if r.host.last_bound_frame.load(Relaxed) != frame {
+            r.host.last_bound_frame.store(frame, Relaxed);
+        }
     }
     if r.host.unmapped_since.load(Relaxed) != 0 {
         r.host.unmapped_since.store(0, Relaxed);
@@ -2296,9 +2607,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if no_room != 0 && !crate::host::long_ago(no_room, NO_ROOM_AGAIN_MS, 0) {
             return None;
         }
-        let clear = r
-            .host
-            .clear
+        let clear_copy = *r.host.clear.lock().unwrap_or_else(|e| e.into_inner());
+        let clear = clear_copy
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
         // Path B (`crate::tiles`): every readable, non-aliased 2D placed
@@ -2329,6 +2639,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 placed,
                 true,
                 readable,
+                is_bcn_format(pc_format(r.desc.format)),
+                r.desc.width,
+                r.desc.height,
                 bytes,
                 crate::tiles::floor(),
                 is_alias,
@@ -2391,18 +2704,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.no_room.swap(0, Relaxed) != 0 {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
-        let twin = twin_texture(&r.desc, &texture);
-        // One line per depth texture with unordered access: its address is
-        // the one target dumps and the captured frame's list of commands
-        // name.
-        if r.desc.flags & 6 == 6 {
-            tracing::info!(
-                resource = ?this,
-                desc = ?r.desc,
-                twin = twin.is_some(),
-                "depth texture with unordered access"
-            );
-        }
+        // Depth UAV twins are allocated lazily on first UAV bind / view creation
+        // (`ensure_twin`), avoiding ~500 MB VRAM for shadow maps never bound as UAVs.
+        let twin: Option<std::sync::Arc<Twin>> = None;
         // `CreateCommittedResource3` starts in `D3D12_BARRIER_LAYOUT_COMMON`
         // (legacy state `COMMON = 0`); `plan_prelude` transitions on first use.
         let state = if initial_common {
@@ -2452,9 +2756,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         *made = Some((arc, twin));
         r.host.has_made.store(true, std::sync::atomic::Ordering::Release);
+        r.host.has_twin.store(false, std::sync::atomic::Ordering::Release);
         r.host.unmapped_since.store(0, Relaxed);
         if is_filled {
             active_filled_insert(this as usize);
+        } else {
+            r.host
+                .last_bound_frame
+                .store(crate::frame::current(), Relaxed);
+            active_targets_insert(this as usize);
         }
         if let Some(wanted_first) = clamped_from {
             clamped_record(this as usize, wanted_first, r.data() as u64);
@@ -3102,16 +3412,35 @@ fn promote_clamped(memory: Option<[u64; 4]>) {
     }
 }
 
+/// Minimum local VRAM usage percent before host RAM pressure may shorten
+/// live-texture idle eviction from 600 s down to 15 s.
+#[cfg(any(windows, test))]
+const LIVE_IDLE_EVICT_VRAM_PCT: u64 = 86;
+
 /// Pure helper adjusting dead/idle sweep thresholds under host/VRAM residency
 /// pressure (`CPU-28`) without ever clamping active Series X LODs (Spec-Trap #7).
+/// Keeps `unmapped_grace_ms = 1_000 ms` on pressure, but never slashes live
+/// texture `idle_ms` while local VRAM is `< 86%` and commit is not critical.
 /// Returns `(unmapped_grace_ms, effective_idle_ms)`.
 #[cfg(any(windows, test))]
-fn sweep_thresholds(unmapped_grace_ms: u64, idle_ms: u64, pressured: bool) -> (u64, u64) {
-    if pressured {
-        (unmapped_grace_ms.min(1_000), idle_ms.min(15_000))
+fn sweep_thresholds(
+    unmapped_grace_ms: u64,
+    idle_ms: u64,
+    pressured: bool,
+    vram_pct: u64,
+    critical_commit: bool,
+) -> (u64, u64) {
+    let grace = if pressured || critical_commit {
+        unmapped_grace_ms.min(1_000)
     } else {
-        (unmapped_grace_ms, idle_ms)
-    }
+        unmapped_grace_ms
+    };
+    let effective_idle = if (pressured && vram_pct >= LIVE_IDLE_EVICT_VRAM_PCT) || critical_commit {
+        idle_ms.min(15_000)
+    } else {
+        idle_ms
+    };
+    (grace, effective_idle)
 }
 
 /// Runs one bounded texture-residency sweep pass on the compact `ACTIVE_FILLED`
@@ -3133,7 +3462,8 @@ fn sweep_once() {
     drain_replaced();
 
     let pressured = crate::residency::pressured();
-    let (unmapped_grace_ms, _) = sweep_thresholds(UNMAPPED_GRACE_MS, u64::MAX, pressured);
+    let critical = crate::residency::critical_commit();
+    let (unmapped_grace_ms, _) = sweep_thresholds(UNMAPPED_GRACE_MS, u64::MAX, pressured, 0, critical);
 
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
 
@@ -3246,14 +3576,21 @@ fn sweep_once() {
         }
         policy = tighter_keep(policy, crate::host::vram_keep(limit, filled));
     }
+    let vram_pct = memory
+        .and_then(|[budget, used, ..]| {
+            let used_net = used.saturating_sub(crate::pool::empty_block_bytes());
+            (budget > 0).then(|| ((u128::from(used_net) * 100) / u128::from(budget)).min(255) as u64)
+        })
+        .unwrap_or(0);
     let (raw_idle_ms, most) = policy;
-    let (_, idle_ms) = sweep_thresholds(UNMAPPED_GRACE_MS, raw_idle_ms, pressured);
+    let (_, idle_ms) = sweep_thresholds(UNMAPPED_GRACE_MS, raw_idle_ms, pressured, vram_pct, critical);
     const EMPTY_COOLDOWN_MS: u64 = 500;
     static EMPTY_AT_MS: CachePadded<std::sync::atomic::AtomicU64> =
         CachePadded(std::sync::atomic::AtomicU64::new(0));
+    let aggressive_live_evict = (pressured && vram_pct >= LIVE_IDLE_EVICT_VRAM_PCT) || critical;
     let skip_idle = most != u64::MAX
         && !emergency
-        && !pressured
+        && !aggressive_live_evict
         && {
             let last_empty = EMPTY_AT_MS.0.load(Relaxed);
             last_empty != 0 && crate::host::now_ms().saturating_sub(last_empty) < EMPTY_COOLDOWN_MS
@@ -3360,6 +3697,17 @@ fn sweep_once() {
     // Pass 3: Re-promote clamped textures when net VRAM pressure subsides (< 86 %).
     promote_clamped(memory);
 
+    // Pass 4: Idle depth-twin and placed-RT reclamation is opt-in (`VICTORY_EVICT_TARGETS=1`):
+    // D3D12 bindless descriptors do not AddRef `ID3D12Resource` and transient frame-graph RT
+    // aliasing can mark live RTs overwritten, so background target destruction can GPU-UAF.
+    // Lazy depth-twin creation (`ensure_twin`) remains always on.
+    if evict_targets_enabled() {
+        sweep_targets_and_twins();
+    }
+
+    // Pass 5: Reclaim completely empty `memory.rs` arenas outside locks (ST-8).
+    crate::memory::let_go_idle();
+
     let elapsed_us = began.elapsed().as_micros() as u64;
     // Only bump `SWEPT_US[0]` when at least one texture was actually evicted so
     // empty ticks do not needlessly wipe `descriptor::host::ListViews` caches (`CPU-23`).
@@ -3372,6 +3720,183 @@ fn sweep_once() {
                 "sweep: {went} host copies of textures the title fills let go ({} KiB, {unmapped_went} unmapped), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
                 bytes >> 10,
                 first.unwrap_or(0)
+            )
+        });
+    }
+}
+
+/// Pass 4 of `sweep_once`: evicts idle depth UAV twins (`>= 600` frames untouched,
+/// keeping the primary depth texture intact) and reclaims dead/unmapped placed
+/// RTs/DSVs when all 4 safety guards hold (`>= 900` frames idle, unmapped or
+/// overwritten by a newer placed resource, `Arc::strong_count == 1`,
+/// `host::references() == 1`). All COM handles drop/retire strictly outside locks (ST-8).
+#[cfg(any(windows, test))]
+fn parse_evict_targets(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1"))
+}
+
+#[cfg(windows)]
+fn evict_targets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_evict_targets(std::env::var("VICTORY_EVICT_TARGETS").ok().as_deref()))
+}
+
+#[cfg(windows)]
+fn sweep_targets_and_twins() {
+    sweep_targets_and_twins_at(crate::frame::current());
+}
+
+#[cfg(windows)]
+fn sweep_targets_and_twins_at(current_frame: u64) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    // Snapshot live target handles under `ACTIVE_TARGETS`, then drop lock before work.
+    let candidates: Vec<Held> = {
+        let Some(m) = ACTIVE_TARGETS.get() else {
+            return;
+        };
+        let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .filter_map(|&at| crate::object::add_ref_alive(at as This).then(|| Held(at as This)))
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    // Snapshot live target guest VA spans under brief read lock to detect overwrites.
+    let live_spans: Vec<(u64, u64, u64, usize)> = {
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+        let mut spans = Vec::with_capacity(targets.len());
+        for (&va, list) in targets.iter() {
+            if va == 0 {
+                continue;
+            }
+            for &addr in list {
+                // SAFETY: `Drop for Resource` removes `addr` from `TARGETS_AT` before free.
+                let r = unsafe { &*(addr as *const Resource) };
+                if let Some(fp) = footprint(&r.desc)
+                    && fp.size > 0
+                {
+                    spans.push((va, va.saturating_add(fp.size), r.host.created_seq, addr));
+                }
+            }
+        }
+        spans
+    };
+
+    let (mut twins_gone, mut twin_bytes_gone, mut rts_gone, mut rt_bytes_gone) = (0u64, 0u64, 0u64, 0u64);
+    for held in candidates {
+        let at = held.0 as usize;
+        let r = resource(held.0);
+        if fills(&r.desc) {
+            continue;
+        }
+        // 1) Idle depth UAV twin eviction (>= 600 frames untouched).
+        if r.host.has_twin.load(Acquire) {
+            let retired_twin = {
+                let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, twin_slot)) = made.as_mut()
+                    && let Some(t) = twin_slot.as_ref()
+                    && twin_evictable(
+                        true,
+                        t.last_uav_frame.load(Relaxed),
+                        current_frame,
+                        std::sync::Arc::strong_count(t),
+                        crate::host::references(&t.colour.texture),
+                        t.plane.as_ref().map(|p| crate::host::references(&p.texture)),
+                        TWIN_IDLE_FRAMES,
+                    )
+                {
+                    r.host.has_twin.store(false, Release);
+                    r.host.depth_written.store(true, Relaxed);
+                    twin_slot.take()
+                } else {
+                    None
+                }
+            };
+            // Lock released BEFORE retiring COM handles (ST-8).
+            if let Some(twin) = retired_twin {
+                let bytes = twin.colour.bytes + twin.plane.as_ref().map_or(0, |p| p.bytes);
+                twins_gone += 1;
+                twin_bytes_gone += bytes;
+                TARGET_SWEEP_STATS[0].fetch_add(1, Relaxed);
+                TARGET_SWEEP_STATS[1].fetch_add(bytes, Relaxed);
+                crate::host::retire_vram(twin, bytes);
+            }
+        }
+        // 2) 4-guard dead/unmapped placed-RT/DSV reclamation (>= 900 frames idle).
+        if !is_placed_backing(&r.backing) || !r.host.has_made.load(Acquire) {
+            continue;
+        }
+        let last_bound = r.host.last_bound_frame.load(Relaxed);
+        if current_frame.saturating_sub(last_bound) < PLACED_RT_IDLE_FRAMES {
+            continue;
+        }
+        let va = r.data() as u64;
+        let fp_size = footprint(&r.desc).map_or(0, |f| f.size);
+        let overwritten = range_overwritten_by_newer(
+            va,
+            va.saturating_add(fp_size),
+            r.host.created_seq,
+            at,
+            &live_spans,
+        );
+        let unmapped = va == 0 || !crate::texture::committed(r.data().cast_const(), 1);
+        if !(unmapped || overwritten) {
+            continue;
+        }
+        let retired_made = {
+            let mut made = r.host.made.write().unwrap_or_else(|e| e.into_inner());
+            let can_evict = made.as_ref().is_some_and(|(host, twin)| {
+                let unmapped_now = va == 0 || !crate::texture::committed(r.data().cast_const(), 1);
+                let twin_ok = twin.as_ref().is_none_or(|t| {
+                    std::sync::Arc::strong_count(t) == 1
+                        && crate::host::references(&t.colour.texture) == 1
+                        && t.plane.as_ref().is_none_or(|p| crate::host::references(&p.texture) == 1)
+                });
+                placed_rt_evictable(
+                    true,
+                    unmapped_now || overwritten,
+                    r.host.last_bound_frame.load(Relaxed),
+                    current_frame,
+                    std::sync::Arc::strong_count(host),
+                    crate::host::references(&host.texture),
+                    twin_ok,
+                    PLACED_RT_IDLE_FRAMES,
+                )
+            });
+            if can_evict {
+                r.host.has_made.store(false, Release);
+                r.host.has_twin.store(false, Release);
+                let taken = made.take();
+                active_targets_remove(at);
+                taken
+            } else {
+                None
+            }
+        };
+        // Lock released BEFORE retiring COM handles (ST-8).
+        if let Some((host, twin)) = retired_made {
+            let host_bytes = host.bytes;
+            let twin_bytes = twin
+                .as_ref()
+                .map_or(0, |t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes));
+            rts_gone += 1;
+            rt_bytes_gone += host_bytes + twin_bytes;
+            TARGET_SWEEP_STATS[2].fetch_add(1, Relaxed);
+            TARGET_SWEEP_STATS[3].fetch_add(host_bytes + twin_bytes, Relaxed);
+            crate::host::retire_vram(host, host_bytes);
+            if let Some(twin) = twin {
+                crate::host::retire_vram(twin, twin_bytes);
+            }
+        }
+    }
+    if twins_gone > 0 || rts_gone > 0 {
+        crate::host::trail(|| {
+            format!(
+                "sweep targets: {twins_gone} idle depth twins ({} KiB), {rts_gone} dead placed RTs ({} KiB) reclaimed",
+                twin_bytes_gone >> 10,
+                rt_bytes_gone >> 10
             )
         });
     }
@@ -3920,6 +4445,95 @@ fn create_committed_castable(
     texture.ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))
 }
 
+/// Normalizes a raw 5-dword clear value `(format, data[4])` against the host
+/// texture's concrete/typeless `res_format` and `res_flags`, ensuring D3D12
+/// `CreateCommittedResource`/`CreateCommittedResource3` never sees an invalid
+/// or mismatched `pOptimizedClearValue`.
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_clear_value(
+    res_format: u32,
+    res_flags: u32,
+    mut value: [u32; 5],
+) -> Option<[u32; 5]> {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if res_flags & (TARGET | DEPTH) == 0 {
+        return None;
+    }
+    value[0] = pc_format(value[0]);
+    if res_flags & (TARGET | UNORDERED) != 0 {
+        value[0] = target_format(value[0]);
+    }
+    let res_is_typeless = family(res_format) == res_format && res_format != 0;
+    if res_is_typeless {
+        if value[0] == 0 || family(value[0]) != res_format || value[0] == res_format {
+            return None;
+        }
+    } else if res_format != 0 {
+        value[0] = res_format;
+    }
+    Some(value)
+}
+
+/// Records the first `ClearRenderTargetView` color before a lazily-created host
+/// render target is allocated, matching `pOptimizedClearValue` and avoiding
+/// D3D12 `id=820` slow-clear warnings.
+#[cfg(windows)]
+pub(crate) fn hint_rtv_clear(this: This, rtv_format: Option<u32>, color: &[f32; 4]) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    const TARGET: u32 = 1;
+    if this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.desc.flags & TARGET == 0 {
+        return;
+    }
+    r.host.last_bound_frame.store(crate::frame::current(), Relaxed);
+    if r.host.has_made.load(Acquire) {
+        return;
+    }
+    let fmt = rtv_format.filter(|&f| f != 0).unwrap_or(r.desc.format);
+    let hinted = [
+        fmt,
+        color[0].to_bits(),
+        color[1].to_bits(),
+        color[2].to_bits(),
+        color[3].to_bits(),
+    ];
+    let mut slot = r.host.clear.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.host.has_made.load(Acquire) {
+        *slot = Some(hinted);
+    }
+}
+
+/// Records the first `ClearDepthStencilView` depth/stencil value before a
+/// lazily-created host depth target is allocated.
+#[cfg(windows)]
+pub(crate) fn hint_dsv_clear(this: This, dsv_format: Option<u32>, depth: f32, stencil: u8) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    const DEPTH: u32 = 2;
+    if this.is_null() {
+        return;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.desc.flags & DEPTH == 0 {
+        return;
+    }
+    r.host.last_bound_frame.store(crate::frame::current(), Relaxed);
+    r.host.depth_written.store(true, Relaxed);
+    if r.host.has_made.load(Acquire) {
+        return;
+    }
+    let fmt = dsv_format.filter(|&f| f != 0).unwrap_or(r.desc.format);
+    let hinted = [fmt, depth.to_bits(), u32::from(stencil), 0, 0];
+    let mut slot = r.host.clear.lock().unwrap_or_else(|e| e.into_inner());
+    if !r.host.has_made.load(Acquire) {
+        *slot = Some(hinted);
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. Returns `(texture, castable_formats, initial_common)`.
 #[cfg(windows)]
@@ -3996,13 +4610,8 @@ fn host_texture_as(
     // and stencil (5 words).
     let clear_value = (!clear.is_null()).then(|| {
         // SAFETY: the title passes a whole clear value.
-        let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
-        value[0] = pc_format(value[0]);
-        if d.flags & (TARGET | UNORDERED) != 0 {
-            value[0] = target_format(value[0]);
-        }
-        value
-    });
+        unsafe { clear.cast::<[u32; 5]>().read_unaligned() }
+    }).and_then(|raw| normalize_clear_value(d.format, d.flags, raw));
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -4270,10 +4879,21 @@ fn hand_out_resource(
         host: Hosted {
             made: std::sync::RwLock::new(None),
             has_made: std::sync::atomic::AtomicBool::new(false),
+            has_twin: std::sync::atomic::AtomicBool::new(false),
+            twin_refused: std::sync::atomic::AtomicBool::new(false),
+            depth_written: std::sync::atomic::AtomicBool::new(false),
+            last_bound_frame: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+            created_seq: if desc.dimension != BUFFER && !fills(&desc) {
+                TARGET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+            } else {
+                0
+            },
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
-            clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
+            clear: std::sync::Mutex::new(
+                (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
+            ),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             no_room: std::sync::atomic::AtomicU64::new(0),
@@ -4294,9 +4914,11 @@ fn hand_out_resource(
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
             let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
-            if targets.insert(resource.data() as u64, at).is_none() {
+            let entry = targets.entry(resource.data() as u64).or_default();
+            if entry.is_empty() {
                 TARGETS_COUNT.0.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
+            entry.push(at);
             TARGETS_EPOCH.0.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         if !lazy() {
@@ -4321,13 +4943,17 @@ impl Drop for Resource {
             crate::texback::released(address);
             textures().remove(&address);
             active_filled_remove(address);
+            active_targets_remove(address);
             clamped_remove(address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                    TARGETS_COUNT.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                if let Some(all) = targets.get_mut(&at) {
+                    all.retain(|&t| t != address);
+                    if all.is_empty() {
+                        targets.remove(&at);
+                        TARGETS_COUNT.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                    }
                 }
             }
         }
@@ -4872,6 +5498,36 @@ extern "system" fn heap_properties(
     S_OK
 }
 
+/// Unwritten vtable slot whose method returns a scalar value (flags, GPU
+/// address) rather than an `HRESULT`: logs once and returns `0` instead of
+/// `E_NOTIMPL` (ported from `VIctory-AMD-UM 0074263`).
+extern "system" fn missing_value<const KIND: usize, const SLOT: usize>() -> u64 {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            object = if KIND == HEAP { "heap" } else { "resource" },
+            slot = format_args!("{:#x}", SLOT * 8),
+            "value method not implemented"
+        );
+    }
+    0
+}
+
+/// Unwritten vtable slot whose method returns a structure through a hidden
+/// first pointer: logs once and returns `out` instead of `E_NOTIMPL` (which
+/// would cause an access violation; ported from `VIctory-AMD-UM 0074263`).
+extern "system" fn missing_struct<const KIND: usize, const SLOT: usize>(out: *mut u8) -> *mut u8 {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            object = if KIND == HEAP { "heap" } else { "resource" },
+            slot = format_args!("{:#x}", SLOT * 8),
+            "struct method not implemented"
+        );
+    }
+    out
+}
+
 /// IUnknown 3, object 4, device child 1, heap 1.
 static HEAP_FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<HEAP, 24>());
@@ -4879,6 +5535,8 @@ static HEAP_FUNCTIONS: Table<24> = {
     f[2] = heap_release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
     f[8] = heap_desc as *const (); // 0x40
+    // Heap1's GPU address: a value, not a status.
+    f[10] = missing_value::<HEAP, 10> as *const (); // 0x50
     Table(f)
 };
 
@@ -4894,6 +5552,11 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[10] = resource_desc as *const (); // 0x50
     f[11] = gpu_address as *const (); // 0x58
     f[14] = heap_properties as *const (); // 0x70
+    // Placement description through hidden pointer, validation flags as value.
+    f[15] = missing_struct::<RESOURCE, 15> as *const (); // 0x78
+    f[16] = missing_value::<RESOURCE, 16> as *const (); // 0x80
+    // Resource2's newer description through hidden pointer.
+    f[19] = missing_struct::<RESOURCE, 19> as *const (); // 0x98
     Table(f)
 };
 
@@ -6226,34 +6889,17 @@ float4 lit() : SV_Target { return 1.0; }
         t2k.mip_levels = 12;
         let mut t1k = texture(1024, 1024, 98, 1);
         t1k.mip_levels = 11;
-        let mut t256 = texture(256, 256, 98, 1);
-        t256.mip_levels = 9;
 
-        // Below 93 %: uncapped (full Series X 2K/4K LODs).
+        // ST-1: when VICTORY_TEXTURE_MAX is unset (`None`), NEVER automatically
+        // clamp dimensions or drop mip 0 even at 99-100% VRAM.
         assert_eq!(over_cap_for(&t4k, None, 0), 0);
         assert_eq!(over_cap_for(&t4k, None, 92), 0);
-        assert_eq!(over_cap_for(&t2k, None, 80), 0);
-        assert_eq!(over_cap_for(&t1k, None, 92), 0);
+        assert_eq!(over_cap_for(&t4k, None, 96), 0);
+        assert_eq!(over_cap_for(&t4k, None, 100), 0);
+        assert_eq!(over_cap_for(&t2k, None, 99), 0);
+        assert_eq!(over_cap_for(&t1k, None, 99), 0);
 
-        // 93..96 %: cap at 1024.
-        assert_eq!(over_cap_for(&t4k, None, 93), 2);
-        assert_eq!(over_cap_for(&t4k, None, 95), 2);
-        assert_eq!(over_cap_for(&t2k, None, 93), 1);
-        assert_eq!(over_cap_for(&t1k, None, 95), 0);
-
-        // 96..98 %: cap at 512.
-        assert_eq!(over_cap_for(&t4k, None, 96), 3);
-        assert_eq!(over_cap_for(&t4k, None, 97), 3);
-        assert_eq!(over_cap_for(&t1k, None, 96), 1);
-        assert_eq!(over_cap_for(&t256, None, 97), 0);
-
-        // 98 %+: cap at 256.
-        assert_eq!(over_cap_for(&t4k, None, 98), 4);
-        assert_eq!(over_cap_for(&t4k, None, 100), 4);
-        assert_eq!(over_cap_for(&t1k, None, 98), 2);
-        assert_eq!(over_cap_for(&t256, None, 100), 0);
-
-        // Explicit VICTORY_TEXTURE_MAX overrides VRAM pressure; 0 disables cap.
+        // Explicit VICTORY_TEXTURE_MAX still applies; 0 disables cap.
         assert_eq!(over_cap_for(&t4k, Some(0), 100), 0);
         assert_eq!(over_cap_for(&t4k, Some(2048), 99), 1);
         assert_eq!(over_cap_for(&t4k, Some(512), 10), 3);
@@ -6262,9 +6908,9 @@ float4 lit() : SV_Target { return 1.0; }
         // Never skips past the last available mip.
         let mut few_mips = texture(4096, 4096, 98, 1);
         few_mips.mip_levels = 2;
-        assert_eq!(over_cap_for(&few_mips, None, 99), 1);
+        assert_eq!(over_cap_for(&few_mips, Some(256), 99), 1);
         few_mips.mip_levels = 1;
-        assert_eq!(over_cap_for(&few_mips, None, 99), 0);
+        assert_eq!(over_cap_for(&few_mips, Some(256), 99), 0);
     }
 
     #[test]
@@ -6829,9 +7475,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 
     #[test]
     fn sweep_thresholds_tighten_under_residency_pressure_without_clamping_lods() {
-        assert_eq!(sweep_thresholds(3_000, 600_000, false), (3_000, 600_000));
-        assert_eq!(sweep_thresholds(3_000, 600_000, true), (1_000, 15_000));
-        assert_eq!(sweep_thresholds(3_000, 5_000, true), (1_000, 5_000));
+        assert_eq!(sweep_thresholds(3_000, 600_000, false, 70, false), (3_000, 600_000));
+        // Under host RAM pressure with local VRAM < 86% and non-critical commit:
+        // tighten unmapped grace to 1 s, but preserve live-texture 600 s idle timeout.
+        assert_eq!(sweep_thresholds(3_000, 600_000, true, 80, false), (1_000, 600_000));
+        assert_eq!(sweep_thresholds(3_000, 600_000, true, 85, false), (1_000, 600_000));
+        // At >= 86% local VRAM under pressure, or whenever commit is critical, slash to 15 s.
+        assert_eq!(sweep_thresholds(3_000, 600_000, true, 86, false), (1_000, 15_000));
+        assert_eq!(sweep_thresholds(3_000, 600_000, false, 50, true), (1_000, 15_000));
+        assert_eq!(sweep_thresholds(3_000, 5_000, true, 90, false), (1_000, 5_000));
         assert_eq!(std::mem::align_of::<CachePadded<std::sync::atomic::AtomicU64>>(), 64);
     }
 
@@ -6848,17 +7500,23 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(parse_held_only(None));
         assert!(parse_held_only(Some("1")));
         assert!(!parse_held_only(Some("0")));
-        assert!(!should_use_tiled(true, true, true, true, 256 << 10, 512 << 10, false, true));
-        assert!(should_use_tiled(true, true, true, true, 512 << 10, 512 << 10, false, true));
-        assert!(!should_use_tiled(true, true, true, true, 512 << 10, 512 << 10, false, false));
-        assert!(!should_use_tiled(true, true, true, true, 1 << 20, 512 << 10, true, true));
-        assert!(!should_use_tiled(false, true, true, true, 1 << 20, 512 << 10, false, true));
+        assert!(is_bcn_format(71)); // BC1_UNORM
+        assert!(is_bcn_format(98)); // BC7_UNORM
+        assert!(!is_bcn_format(28)); // R8G8B8A8_UNORM (non-BCn)
+        let floor = 2u64 << 20;
+        assert!(!should_use_tiled(true, true, true, true, true, 1024, 1024, 1 << 20, floor, false, true));
+        assert!(!should_use_tiled(true, true, true, true, false, 2048, 2048, 4 << 20, floor, false, true));
+        assert!(!should_use_tiled(true, true, true, true, true, 512, 2048, 4 << 20, floor, false, true));
+        assert!(should_use_tiled(true, true, true, true, true, 1024, 1024, 2 << 20, floor, false, true));
+        assert!(!should_use_tiled(true, true, true, true, true, 2048, 2048, 4 << 20, floor, false, false));
+        assert!(!should_use_tiled(true, true, true, true, true, 2048, 2048, 4 << 20, floor, true, true));
+        assert!(!should_use_tiled(false, true, true, true, true, 2048, 2048, 4 << 20, floor, false, true));
 
         if crate::host::host().is_none() || !held_only() || !crate::tiles::wanted() {
             return;
         }
 
-        // 1) Small (< 512 KiB) 256x256 BC7 placed texture -> Path A (`held_only`).
+        // 1) Small (< 2 MiB) 256x256 BC7 placed texture -> Path A (`held_only`).
         let small_desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let small_bytes = placed_bytes(&small_desc).unwrap();
         assert!(small_bytes < crate::tiles::floor());
@@ -6870,12 +7528,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         let small_tex = texture_at(small_mem as u64, &small_desc).unwrap();
         want_level(small_tex, 2);
         let small_copy = host_copy(small_tex).unwrap();
-        assert!(small_copy.tiled.is_none(), "< 512 KiB texture must stay on Path A (non-tiled)");
-        assert_eq!(small_copy.base, 2, "< 512 KiB texture must commit only held levels via Path A");
+        assert!(small_copy.tiled.is_none(), "< 2 MiB texture must stay on Path A (non-tiled)");
+        assert_eq!(small_copy.base, 2, "< 2 MiB texture must commit only held levels via Path A");
 
-        // 2) Large (>= 512 KiB) 1024x1024 BC7 placed texture, partially reserved (uncommitted top mips)
+        // 2) Large (>= 2 MiB, >= 1024x1024) 2048x2048 BC7 placed texture, partially reserved
         //    -> Path B (Tier-2 `CreateReservedResource`).
-        let large_desc = [3u32, 0, 0, 0, 1024, 0, 1024, 0xb_0001, 98, 1, 0, 0x105, 0, 0];
+        let large_desc = [3u32, 0, 0, 0, 2048, 0, 2048, 0xc_0001, 98, 1, 0, 0x105, 0, 0];
         let large_bytes = placed_bytes(&large_desc).unwrap();
         assert!(large_bytes >= crate::tiles::floor());
         // SAFETY: reserve-only allocation simulates partially-mapped streaming texture.
@@ -6890,15 +7548,345 @@ void main(uint3 id : SV_DispatchThreadID) {
         let tiled = large_copy
             .tiled
             .as_ref()
-            .expect(">= 512 KiB partly-mapped 2D mipmapped texture must use Tier-2 CreateReservedResource");
+            .expect(">= 2 MiB >= 1024x1024 partly-mapped BCn texture must use Tier-2 CreateReservedResource");
 
         // 3) Simulate demotion on the live Tier-2 texture and verify `want_level(tex, 0)`
         //    immediately clears `demote_floor` back to 0.
-        let (changed, missing) = tiled.uploaded(&large_copy.texture, (1u32 << 11) - 1, true);
+        let (changed, missing) = tiled.uploaded(&large_copy.texture, (1u32 << 12) - 1, true);
         assert!(changed && !missing);
         assert!(tiled.begin_demotion(2, 100, 100));
         assert_eq!(tiled.demote_floor(), 2);
         want_level(large_tex, 0);
         assert_eq!(tiled.demote_floor(), 0, "want_level(0) must immediately reset demote_floor to 0");
+    }
+
+    #[test]
+    fn normalize_clear_value_handles_typed_typeless_and_non_rt() {
+        // Non-RT/DSV textures never take an optimized clear value.
+        assert_eq!(normalize_clear_value(28, 0, [28, 0, 0, 0, 0]), None);
+        assert_eq!(normalize_clear_value(28, 4, [28, 0, 0, 0, 0]), None);
+        // Concrete RT format forces clear format to match `res_format`.
+        let color = [0u32, 0.25f32.to_bits(), 0.5f32.to_bits(), 0.75f32.to_bits(), 1.0f32.to_bits()];
+        assert_eq!(
+            normalize_clear_value(28, 1, color),
+            Some([28, 0.25f32.to_bits(), 0.5f32.to_bits(), 0.75f32.to_bits(), 1.0f32.to_bits()])
+        );
+        // Typeless RT (R8G8B8A8_TYPELESS = 27) accepts concrete family member (28) and rejects typeless/zero.
+        assert_eq!(normalize_clear_value(27, 1, [28, 1, 2, 3, 4]), Some([28, 1, 2, 3, 4]));
+        assert_eq!(normalize_clear_value(27, 1, [27, 1, 2, 3, 4]), None);
+        assert_eq!(normalize_clear_value(27, 1, [0, 1, 2, 3, 4]), None);
+        // Concrete depth format (D32_FLOAT = 40) preserved.
+        assert_eq!(normalize_clear_value(40, 2, [40, 1.0f32.to_bits(), 0, 0, 0]), Some([40, 1.0f32.to_bits(), 0, 0, 0]));
+    }
+
+    /// Mid-list `twin_use` executes `pass_plane` immediately before a same-list
+    /// depth read (`PLANES[2]` stays 0, `clobber_gen` advances) and executes
+    /// `pass_plane_to_twin` before a same-list UAV read (`PLANES[1]` stays 0).
+    #[cfg(windows)]
+    #[test]
+    fn mid_list_depth_plane_sync_eliminates_stale_reads_and_bumps_clobber_gen() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        const DEPTH_WRITE: u32 = 0x10;
+        let desc = ResourceDesc {
+            flags: 6,
+            ..texture(8, 8, 118, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                DEPTH_WRITE,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut depth
+            ),
+            S_OK
+        );
+        if twin_plane_resource(depth).is_none() {
+            return;
+        }
+        let planes1_before = PLANES[1].load(Relaxed);
+        let planes2_before = PLANES[2].load(Relaxed);
+
+        let list = host.new_list().unwrap();
+        assert_eq!(list.clobber_gen(), 0);
+        // Simulate compute UAV write to depth twin, then same-list depth read:
+        assert!(list.twin_use(depth, true, true));
+        list.twins_written();
+        assert!(list.twin_use(depth, false, false));
+        assert!(list.clobber_gen() >= 1, "mid-list pass_plane must bump clobber_gen");
+        assert_eq!(
+            PLANES[2].load(Relaxed),
+            planes2_before,
+            "mid-list depth read must not increment stale PLANES[2]"
+        );
+
+        // Simulate same-list depth write followed by UAV twin use (depth -> twin.plane):
+        let gen_after_plane = list.clobber_gen();
+        assert!(list.twin_use(depth, false, true));
+        assert!(list.twin_use(depth, true, false));
+        assert!(
+            list.clobber_gen() > gen_after_plane,
+            "mid-list pass_plane_to_twin must bump clobber_gen"
+        );
+        assert_eq!(
+            PLANES[1].load(Relaxed),
+            planes1_before,
+            "depth-to-twin sync must not increment PLANES[1]"
+        );
+
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    /// Newer `ResourceDesc1` is 64 bytes (52 B plain fields + 12 B mip region)
+    /// and both `allocation_info1` (Device4) and `allocation_info2` (Device8)
+    /// place every entry identically to `allocation_info`.
+    #[test]
+    fn newer_allocation_infos_read_every_description() {
+        assert_eq!(size_of::<ResourceDesc1>(), 64);
+        let descs = [buffer(100), texture(256, 256, 28, 0)];
+        let mut plain = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info(&mut plain, std::ptr::null(), 0, 2, descs.as_ptr());
+
+        // 52 bytes of plain fields followed by 12 bytes of non-zero mip region.
+        let mut raw = [[0u64; 8]; 2];
+        for (to, from) in raw.iter_mut().zip(&descs) {
+            // SAFETY: 52 bytes of a 56-byte description into 64 bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(from).cast::<u8>(),
+                    to.as_mut_ptr().cast::<u8>(),
+                    RESOURCE_DESC_FIELDS,
+                );
+                to.as_mut_ptr().cast::<u8>().add(RESOURCE_DESC_FIELDS).write_bytes(0xff, 12);
+            }
+        }
+        let zero = || AllocationInfo1 { offset: 0, alignment: 0, size: 0 };
+        let mut each = [zero(), zero()];
+        let mut info = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info2(&mut info, std::ptr::null(), 0, 2, raw.as_ptr().cast(), each.as_mut_ptr());
+        assert_eq!(info, plain);
+        assert_eq!(each[1].offset, KIB_64);
+        assert_eq!(each[1].size, footprint(&descs[1]).unwrap().size);
+
+        let mut each = [zero(), zero()];
+        let mut info = AllocationInfo { size: 0, alignment: 0 };
+        allocation_info1(&mut info, std::ptr::null(), 0, 2, descs.as_ptr(), each.as_mut_ptr());
+        assert_eq!(info, plain);
+        assert_eq!(each[1].offset, KIB_64);
+    }
+
+    #[test]
+    fn missing_value_and_struct_vtable_slots_return_zero_and_out_ptr() {
+        type ValFn = extern "system" fn() -> u64;
+        type StructFn = extern "system" fn(*mut u8) -> *mut u8;
+        // SAFETY: vtable slots wired to `missing_value` / `missing_struct`.
+        unsafe {
+            let heap_gpu_va: ValFn = std::mem::transmute(HEAP_FUNCTIONS.0[10]);
+            assert_eq!(heap_gpu_va(), 0);
+            let res_flags: ValFn = std::mem::transmute(RESOURCE_FUNCTIONS.0[16]);
+            assert_eq!(res_flags(), 0);
+            let mut buf = [0xAAu8; 64];
+            let res_place: StructFn = std::mem::transmute(RESOURCE_FUNCTIONS.0[15]);
+            assert_eq!(res_place(buf.as_mut_ptr()), buf.as_mut_ptr());
+            let res_desc1: StructFn = std::mem::transmute(RESOURCE_FUNCTIONS.0[19]);
+            assert_eq!(res_desc1(buf.as_mut_ptr()), buf.as_mut_ptr());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn targets_at_keeps_multiple_entries_at_same_address() {
+        let null = std::ptr::null();
+        let addr = 0x0000_0055_1234_0000u64;
+        let desc = ResourceDesc {
+            flags: 4, // ALLOW_UNORDERED_ACCESS (!fills)
+            ..texture(16, 16, 42, 1)
+        };
+        let (mut first, mut second) = (null, null);
+        assert_eq!(
+            create_at_address(null, addr, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut first),
+            S_OK
+        );
+        assert_eq!(
+            create_at_address(null, addr, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut second),
+            S_OK
+        );
+        {
+            let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+            let list = targets.get(&addr).expect("both targets tracked at addr");
+            assert_eq!(list.as_slice(), &[first as usize, second as usize]);
+        }
+        // Dropping the newer second target must keep the older first target registered.
+        assert_eq!(slot::<Release>(second, 0x10)(second), 0);
+        {
+            let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+            let list = targets.get(&addr).expect("first target remains after second drops");
+            assert_eq!(list.as_slice(), &[first as usize]);
+        }
+        // Dropping the first target removes the address key cleanly.
+        assert_eq!(slot::<Release>(first, 0x10)(first), 0);
+        {
+            let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+            assert!(!targets.contains_key(&addr));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lazy_depth_twin_create_evict_and_recreate() {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        // Pure guard unit checks.
+        assert!(!twin_evictable(false, 0, 1000, 1, 1, None, TWIN_IDLE_FRAMES));
+        assert!(!twin_evictable(true, 500, 1099, 1, 1, None, TWIN_IDLE_FRAMES));
+        assert!(twin_evictable(true, 500, 1100, 1, 1, None, TWIN_IDLE_FRAMES));
+        assert!(!twin_evictable(true, 500, 1200, 2, 1, None, TWIN_IDLE_FRAMES));
+        assert!(!twin_evictable(true, 500, 1200, 1, 2, None, TWIN_IDLE_FRAMES));
+        assert!(!twin_evictable(true, 500, 1200, 1, 1, Some(2), TWIN_IDLE_FRAMES));
+        assert!(twin_evictable(true, 500, 1200, 1, 1, Some(1), TWIN_IDLE_FRAMES));
+
+        if crate::host::host().is_none() {
+            return;
+        }
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: 6, // DEPTH | UNORDERED_ACCESS
+            ..texture(16, 16, 53, 1)
+        };
+        let mut depth = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &desc, 0x10, null.cast(), &RESOURCE_IIDS[0], &mut depth),
+            S_OK
+        );
+        // Primary depth texture creation and DSV/SRV checks (`host_resource`, `twin`)
+        // MUST NOT eagerly allocate the UAV twin.
+        assert!(host_resource(depth).is_some());
+        assert!(!resource(depth).host.has_twin.load(Acquire));
+        assert!(twin(depth).is_none(), "twin() must not eagerly allocate on DSV/SRV checks");
+        assert!(!resource(depth).host.has_twin.load(Acquire));
+
+        // First UAV access (`twin_resource`) lazily allocates the twin.
+        if twin_resource(depth).is_none() {
+            assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
+            return; // VICTORY_DEPTH_TWINS=0
+        }
+        assert!(resource(depth).host.has_twin.load(Acquire));
+        assert!(twin(depth).is_some());
+
+        // Sweep at `current_frame = TWIN_IDLE_FRAMES + 10` with `last_uav_frame = 0`
+        // so `sweep_targets_and_twins_at` evicts the idle twin while keeping primary depth intact.
+        {
+            let made = resource(depth).host.made.read().unwrap_or_else(|e| e.into_inner());
+            let t = made.as_ref().unwrap().1.as_ref().unwrap();
+            t.last_uav_frame.store(0, Relaxed);
+        }
+        sweep_targets_and_twins_at(TWIN_IDLE_FRAMES + 10);
+        assert!(
+            resource(depth).host.has_made.load(Acquire),
+            "primary depth texture must stay intact when idle twin is evicted"
+        );
+        assert!(
+            !resource(depth).host.has_twin.load(Acquire),
+            "idle depth twin untouched for >= 600 frames must be evicted"
+        );
+        assert!(twin(depth).is_none());
+
+        // Subsequent UAV bind lazily recreates the twin cleanly.
+        assert!(twin_resource(depth).is_some());
+        assert!(resource(depth).host.has_twin.load(Acquire));
+        assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn placed_rt_four_guard_eviction_refuses_live_and_reclaims_dead() {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // All 4 guards must hold simultaneously:
+        assert!(placed_rt_evictable(true, true, 100, 1000, 1, 1, true, PLACED_RT_IDLE_FRAMES));
+        // Refuses non-placed (committed) RT:
+        assert!(!placed_rt_evictable(false, true, 100, 1000, 1, 1, true, PLACED_RT_IDLE_FRAMES));
+        // Guard 1: refuses mapped & not overwritten RT:
+        assert!(!placed_rt_evictable(true, false, 100, 1000, 1, 1, true, PLACED_RT_IDLE_FRAMES));
+        // Guard 2: refuses bound within < 900 frames:
+        assert!(!placed_rt_evictable(true, true, 101, 1000, 1, 1, true, PLACED_RT_IDLE_FRAMES));
+        // Guard 3: refuses Arc::strong_count > 1:
+        assert!(!placed_rt_evictable(true, true, 100, 1000, 2, 1, true, PLACED_RT_IDLE_FRAMES));
+        // Guard 4: refuses host::references() > 1 (in-flight command list or live view):
+        assert!(!placed_rt_evictable(true, true, 100, 1000, 1, 2, true, PLACED_RT_IDLE_FRAMES));
+        // Refuses busy twin:
+        assert!(!placed_rt_evictable(true, true, 100, 1000, 1, 1, false, PLACED_RT_IDLE_FRAMES));
+
+        // Overwrite detection:
+        let spans = [(0x1000u64, 0x5000u64, 1u64, 10usize), (0x4000, 0x8000, 2, 20)];
+        assert!(range_overwritten_by_newer(0x1000, 0x5000, 1, 10, &spans));
+        assert!(!range_overwritten_by_newer(0x4000, 0x8000, 2, 20, &spans));
+
+        if crate::host::host().is_none() {
+            return;
+        }
+        // End-to-end test: live mapped placed RT is NOT evicted; once unmapped & >= 900 frames idle, it IS evicted.
+        let desc = ResourceDesc {
+            flags: 1, // ALLOW_RENDER_TARGET
+            ..texture(16, 16, 28, 1)
+        };
+        let bytes = footprint(&desc).unwrap().size as usize;
+        // SAFETY: private allocation owned by this test.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let null = std::ptr::null();
+        let mut rt = null;
+        assert_eq!(
+            create_at_address(null, mem as u64, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut rt),
+            S_OK
+        );
+        assert!(host_resource(rt).is_some());
+        assert!(resource(rt).host.has_made.load(Acquire));
+
+        let sweep_frame = PLACED_RT_IDLE_FRAMES + 10;
+        resource(rt).host.last_bound_frame.store(0, Relaxed);
+        // Mapped & not overwritten -> Guard 1 MUST refuse eviction!
+        sweep_targets_and_twins_at(sweep_frame);
+        assert!(
+            resource(rt).host.has_made.load(Acquire),
+            "live mapped placed RT must NEVER be evicted"
+        );
+
+        // Hold an extra Arc clone -> Guard 3 MUST refuse even when unmapped!
+        let pinned = host_copy(rt).unwrap();
+        resource(rt).host.last_bound_frame.store(0, Relaxed);
+        // SAFETY: unmap backing memory to satisfy Guard 1.
+        assert_ne!(unsafe { VirtualFree(mem, 0, MEM_RELEASE) }, 0);
+        sweep_targets_and_twins_at(sweep_frame);
+        assert!(
+            resource(rt).host.has_made.load(Acquire),
+            "Guard 3 must refuse eviction while Arc::strong_count > 1"
+        );
+        drop(pinned);
+
+        // Now all 4 guards hold -> sweep reclaims the dead unmapped placed RT!
+        sweep_targets_and_twins_at(sweep_frame);
+        assert!(
+            !resource(rt).host.has_made.load(Acquire),
+            "dead unmapped placed RT with all 4 guards satisfied must be reclaimed"
+        );
+        assert_eq!(slot::<Release>(rt, 0x10)(rt), 0);
+    }
+
+    #[test]
+    fn target_eviction_defaults_opt_in() {
+        assert!(!parse_evict_targets(None));
+        assert!(!parse_evict_targets(Some("0")));
+        assert!(parse_evict_targets(Some("1")));
     }
 }

@@ -232,6 +232,10 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Maximum idle backing lists retained in [`BACKS`] (trimmed from 384 -> 128
+/// to cut idle host CPU RAM while covering burst recording concurrency).
+const BACKS_CAP: usize = 128;
+
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -376,7 +380,7 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             let mut backs = held(&BACKS);
-            if backs.len() < 384 {
+            if backs.len() < BACKS_CAP {
                 backs.push(inner.back);
             } else {
                 drop(backs);

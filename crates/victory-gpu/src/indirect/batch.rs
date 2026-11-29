@@ -34,9 +34,9 @@ pub(crate) const TIMES: u32 = 31;
 
 pub(crate) const SOURCE: &str = r#"
 #if BUDGET_TRACK
-#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0), UAV(u1)"
+#define RS "SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), SRV(t2, flags=DATA_VOLATILE), SRV(t3, flags=DATA_VOLATILE), SRV(t4, flags=DATA_VOLATILE), SRV(t5, flags=DATA_VOLATILE), SRV(t6, flags=DATA_VOLATILE), SRV(t7, flags=DATA_VOLATILE), SRV(t8, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE), UAV(u1, flags=DATA_VOLATILE)"
 #else
-#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), SRV(t6), SRV(t7), SRV(t8), UAV(u0)"
+#define RS "SRV(t0, flags=DATA_VOLATILE), SRV(t1, flags=DATA_VOLATILE), SRV(t2, flags=DATA_VOLATILE), SRV(t3, flags=DATA_VOLATILE), SRV(t4, flags=DATA_VOLATILE), SRV(t5, flags=DATA_VOLATILE), SRV(t6, flags=DATA_VOLATILE), SRV(t7, flags=DATA_VOLATILE), SRV(t8, flags=DATA_VOLATILE), UAV(u0, flags=DATA_VOLATILE)"
 #endif
 ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);

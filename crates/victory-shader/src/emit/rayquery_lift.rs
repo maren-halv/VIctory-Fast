@@ -487,34 +487,23 @@ pub(crate) struct ResolvedRayInputs {
 }
 
 /// Un-fused Pass 1 / Pass 2 plumbing for a speculative opaque Pass 1 (`FORCE_OPAQUE`) ->
-/// out-of-loop one-shot `Committed*` `AnyHit` check -> guarded `nextafter_down(t1)` Pass 2
-/// `while (Proceed())` loop (`ARCH-12`, zero `spec_phi` / `need_trace_phi` inside the loop).
+/// out-of-loop one-shot `Committed*` `AnyHit` check -> Pass 2 `while (Proceed())` loop
+/// (`ARCH-12`, zero `spec_phi` / `need_trace_phi` inside the loop; Pass 2 always starts from
+/// the original `t_min` because advancing `t_min` by 1 ULP breaks world-space ray origins).
 #[derive(Debug, Clone)]
 pub(crate) struct SpeculativeAnyHit {
     /// Entry bridge block for Pass 1's out-of-loop `Committed*` `AnyHit` check.
     pub p1_bridge_blk: usize,
     /// Pass 1 `CandidateInput` values materialized from `Committed*` / `init_vals` in `p1_bridge_blk`.
     pub p1_cand_outs: Vec<(Value, V)>,
-    /// Pass 1 `COMMITTED_RAY_T(rq)` (`f32`) read once in `p1_bridge_blk` (when needed).
-    pub p1_t_f32: Option<V>,
     /// Pass 1 `COMMITTED_RAY_T(rq)` (`i32` bitcast) read once in `p1_bridge_blk` (when needed).
     pub p1_t_i32: Option<V>,
-    /// `RayQuery` handle for deferred Pass-1-reject `COMMITTED_RAY_T` reads (`R2-F`).
-    pub(crate) rq: V,
-    /// When `true`, `COMMITTED_RAY_T` was omitted from `p1_bridge_blk` because neither Pass 1
-    /// `AnyHit` nor post-loop outputs read it; `finish_fno_spec_pass1` emits it strictly on the
-    /// Pass-1-reject edge (`p1_reject_blk` -> `p2_trace_blk`) before `TraceRayInline(p2)`.
-    pub(crate) defer_p1_t_to_reject: bool,
     /// Pass 1 hit/miss check block (branches to `p1_bridge_blk` on hit or `after_blk` on miss).
     pub p1_check_blk: usize,
     /// Present for dynamic `ray_flags`: `start_blk` bypasses Pass 1 directly into `p2_trace_blk`.
     pub dyn_bypass_blk: Option<usize>,
-    /// `t_min` (`f32`) passed to `TraceRayInline`, needed to wire `p2_t1_phi` on dynamic bypass.
-    pub t_min_f32: V,
     /// `p2_trace_blk` `i1` PHI tracking whether Pass 2 came from Pass 1 reject (`true`) vs dynamic bypass (`false`).
     pub p2_from_p1_phi: Option<V>,
-    /// `p2_trace_blk` `f32` PHI merging `(p1_t_f32, p1_tail_blk)` and `(t_min_f32, dyn_bypass_blk)`.
-    pub p2_t1_phi: Option<V>,
     /// Guard 4 (AMD RDNA 4 `2 * tMin` bug): `(p2_t_phi, pt_latch, commit_ray_t)` completed at Pass 2's tail.
     pub p2_t_track: Option<(V, V, V)>,
     /// Target when Pass 1's hit is rejected (`TraceRayInline(p2)` runs here, strictly before `proceed_blk`).
@@ -730,6 +719,10 @@ struct Analyzer<'a> {
     bvh_nodes: HashMap<Site, BvhNodes>,
     /// `Resources::descriptors` indexed by `Site`.
     descriptors: HashMap<Site, &'a Source>,
+    /// Shared BDD satisfiability cache across all analysis queries on this program.
+    meets: std::cell::RefCell<crate::structure::Meets>,
+    /// Memoized 2-literal `bools.meet` results (both SAT and UNSAT), keyed by sorted `(lit_a, lit_b)`.
+    pair_meet: std::cell::RefCell<HashMap<(u32, u32), bool>>,
 }
 
 /// Finds all verified XDXR BVH traversal loops in `p` that can be safely lifted
@@ -745,6 +738,208 @@ pub(crate) fn find_ray_loops(
     }
     let a = Analyzer::new(p, structured, res, scalar);
     a.run()
+}
+
+/// Summary of one lifted `RayLoop` for offline corpus auditing.
+#[derive(Debug)]
+pub struct BvhLoopAudit {
+    pub entry_block: usize,
+    pub kind: String,
+    pub t_min_some: bool,
+    pub ray_flags: String,
+    pub instance_mask: String,
+    pub active_ray: bool,
+    pub outputs_total: usize,
+    pub zero_outputs: usize,
+    pub copy_outputs: usize,
+    pub state_var_outputs: usize,
+    pub cand_meta: usize,
+    pub comm_meta: usize,
+    pub direct_normals: usize,
+    pub anomalies: Vec<String>,
+}
+
+/// Full-shader BVH lifting audit report for offline corpus verification.
+#[derive(Debug)]
+pub struct BvhShaderAudit {
+    pub bvh_insts: usize,
+    pub unlifted_bvh_sites: usize,
+    pub loops: Vec<BvhLoopAudit>,
+}
+
+/// Runs `find_ray_loops` and verifies structural invariants on every lifted loop in `p`.
+pub fn audit_bvh_program(
+    p: &Program,
+    structured: &Structured,
+    res: &Resources,
+) -> BvhShaderAudit {
+    let scalar: HashMap<Site, Address> = res.scalar.iter().copied().collect();
+    let a = Analyzer::new(p, structured, res, &scalar);
+    let loops = a.run();
+
+    let mut covered_blocks: HashSet<usize> = HashSet::new();
+    for rl in &loops {
+        covered_blocks.insert(rl.entry_block);
+        covered_blocks.extend(rl.skipped_blocks.iter().copied());
+    }
+    let unlifted_bvh_sites = res
+        .bvh
+        .iter()
+        .filter(|&&((b, _), _)| !covered_blocks.contains(&b))
+        .count();
+
+    let fmt_inp = |inp: RayInput| match inp {
+        RayInput::Const(c) => format!("Const(0x{c:x})"),
+        RayInput::Val(v) => format!("Val({v:?})"),
+        RayInput::ShiftedMask(v) => format!("ShiftedMask({v:?})"),
+    };
+
+    let mut out_loops = Vec::with_capacity(loops.len());
+    for (li, rl) in loops.iter().enumerate() {
+        let mut loop_all: HashSet<usize> = rl.skipped_blocks.iter().copied().collect();
+        loop_all.insert(rl.entry_block);
+        if let RayLoopKind::AnyHit(ah) = &rl.kind {
+            loop_all.extend(ah.body_blocks.iter().copied());
+        }
+        let mut anomalies = Vec::new();
+
+        let kind = match &rl.kind {
+            RayLoopKind::OpaqueOnly => "OpaqueOnly".to_owned(),
+            RayLoopKind::AnyHit(ah) => format!(
+                "AnyHit(sv={},fno_spec={},2p={},afh={},inv={})",
+                ah.state_vars.len(),
+                is_fno_speculative_eligible(rl),
+                is_two_pass_eligible(rl),
+                ah.accept_first_hit,
+                ah.accept_invert,
+            ),
+            RayLoopKind::FrontBackTrack { .. } => format!(
+                "FBT(mirror={},split={},2p={})",
+                is_front_back_mirror_tlas_eligible(rl),
+                is_front_back_mask_split_eligible(rl),
+                is_front_back_two_pass_eligible(rl),
+            ),
+        };
+
+        let mut zero_outputs = 0usize;
+        let mut copy_outputs = 0usize;
+        let mut state_var_outputs = 0usize;
+        for b in &rl.outputs {
+            match b.output {
+                RayOutput::Zero => {
+                    zero_outputs += 1;
+                    let is_timeout = a.is_iter_counter_or_timeout(b.value, &loop_all, rl.entry_block, 0);
+                    if !is_timeout
+                        && !a.uses_disjoint_from_entry(
+                            b.value,
+                            &loop_all,
+                            rl.entry_block,
+                            &loops,
+                            &covered_blocks,
+                        )
+                    {
+                        anomalies.push(format!(
+                            "L[{li}] RayOutput::Zero on {:?} ({:?}) is NOT timeout and NOT disjoint from entry!",
+                            b.value,
+                            a.value_reg(b.value),
+                        ));
+                    }
+                }
+                RayOutput::CopyOf(pre) => {
+                    copy_outputs += 1;
+                    if a.def_block(pre).is_some_and(|db| loop_all.contains(&db)) {
+                        anomalies.push(format!(
+                            "L[{li}] RayOutput::CopyOf({pre:?}) defined inside loop!"
+                        ));
+                    }
+                }
+                RayOutput::AnyHitState(_) => {
+                    state_var_outputs += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if let RayLoopKind::AnyHit(ah) = &rl.kind {
+            let ah_set: HashSet<usize> = ah.body_blocks.iter().copied().collect();
+            for (k, sv) in ah.state_vars.iter().enumerate() {
+                if !a.def_block(sv.next).is_some_and(|db| loop_all.contains(&db)) {
+                    anomalies.push(format!(
+                        "L[{li}] AnyHit state_var[{k}] ({:?}) next={:?} defined outside loop",
+                        sv.reg, sv.next
+                    ));
+                }
+                let in_outs = rl
+                    .outputs
+                    .iter()
+                    .any(|o| matches!(o.output, RayOutput::AnyHitState(idx) if idx == k));
+                if !in_outs {
+                    // Acceptable only if state_var is purely loop-internal (e.g. counter/accumulator used only inside AnyHit).
+                    anomalies.push(format!(
+                        "L[{li}] info: AnyHit state_var[{k}] ({:?}) not in rl.outputs",
+                        sv.reg
+                    ));
+                }
+            }
+            for &(val, ci) in &ah.inputs {
+                if ci == CandidateInput::Zero {
+                    // Check if `val` has any direct operand read inside `ah_set` whose guard meets entry,
+                    // OR a guarded write in `ah_set` whose result escapes `ah_set`!
+                    for &(ub, idx_opt) in &a.uses[val.0 as usize] {
+                        if !ah_set.contains(&ub) {
+                            continue;
+                        }
+                        if let Some(ui) = idx_opt
+                            && structured.guards[ub][ui].is_some()
+                        {
+                            let inst = &p.blocks[ub].insts[ui];
+                            for &(r, rv) in &inst.reads {
+                                if rv == val
+                                    && let Some(w) = inst.write(r)
+                                {
+                                    let escapes = a.uses[w.0 as usize]
+                                        .iter()
+                                        .any(|&(wb, _)| !ah_set.contains(&wb));
+                                    if escapes {
+                                        anomalies.push(format!(
+                                            "L[{li}] CandidateInput::Zero on {val:?} ({:?}) guarded-write {w:?} ESCAPES anyhit_set",
+                                            a.value_reg(val),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out_loops.push(BvhLoopAudit {
+            entry_block: rl.entry_block,
+            kind,
+            t_min_some: rl.t_min.is_some(),
+            ray_flags: fmt_inp(rl.ray_flags),
+            instance_mask: fmt_inp(rl.instance_mask),
+            active_ray: rl.active_ray_mask.is_some(),
+            outputs_total: rl.outputs.len(),
+            zero_outputs,
+            copy_outputs,
+            state_var_outputs,
+            cand_meta: match &rl.kind {
+                RayLoopKind::AnyHit(ah) => ah.cand_meta_loads.len(),
+                _ => 0,
+            },
+            comm_meta: rl.committed_meta_loads.len(),
+            direct_normals: rl.direct_normals.len(),
+            anomalies,
+        });
+    }
+
+    BvhShaderAudit {
+        bvh_insts: res.bvh.len(),
+        unlifted_bvh_sites,
+        loops: out_loops,
+    }
 }
 
 impl<'a> Analyzer<'a> {
@@ -821,6 +1016,8 @@ impl<'a> Analyzer<'a> {
             uses,
             bvh_nodes,
             descriptors,
+            meets: std::cell::RefCell::new(crate::structure::Meets::default()),
+            pair_meet: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -838,16 +1035,31 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        let lit = |(b, h): (Bool, bool)| -> u32 { (b.raw() << 1) | u32::from(h) };
+        let mut meets = self.meets.borrow_mut();
+        let mut pairs = self.pair_meet.borrow_mut();
+        if all.len() == 2 {
+            let (l1, l2) = (lit(all[0]), lit(all[1]));
+            let key = if l1 <= l2 { (l1, l2) } else { (l2, l1) };
+            return *pairs
+                .entry(key)
+                .or_insert_with(|| self.st.bools.meet_seen(all, &mut meets));
+        }
         if all.len() > 2 {
             for (i, &p1) in all.iter().enumerate() {
                 for &p2 in &all[i + 1..] {
-                    if !self.st.bools.meet(&[p1, p2]) {
+                    let (l1, l2) = (lit(p1), lit(p2));
+                    let key = if l1 <= l2 { (l1, l2) } else { (l2, l1) };
+                    let sat = *pairs
+                        .entry(key)
+                        .or_insert_with(|| self.st.bools.meet_seen(&[p1, p2], &mut meets));
+                    if !sat {
                         return false;
                     }
                 }
             }
         }
-        self.st.bools.meet(all)
+        self.st.bools.meet_seen(all, &mut meets)
     }
 
     /// Returns `base` extended with the per-lane conditions holding on CFG edge `pred -> succ`.
@@ -3506,16 +3718,12 @@ impl<'a> Analyzer<'a> {
                             &skipped_tail_set,
                         )
                 });
-                let read_post_loop = scaff_vals.iter().any(|sv| {
-                    self.uses[sv.0 as usize].iter().any(|&(ub, uidx)| {
-                        !nodes.contains(&ub)
-                            && uidx.is_some_and(|ui| {
-                                let uinst = &self.p.blocks[ub].insts[ui];
-                                let ops = operand_reads(self.p, uinst);
-                                uinst.reads.iter().any(|&(r, rv)| rv == *sv && ops.contains(&r))
-                            })
-                    })
-                });
+                let empty_lifted: HashSet<usize> = HashSet::new();
+                let read_post_loop = scaff_vals
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(next))
+                    .any(|sv| !self.uses_disjoint_from_entry(sv, nodes, entry_block, &[], &empty_lifted));
                 if !read_in_anyhit && !read_post_loop {
                     continue;
                 }
@@ -3724,7 +3932,6 @@ impl<'a> Analyzer<'a> {
                     if self.bools_meet(&check) {
                         return false;
                     }
-                    continue;
                 }
                 if let Some(g) = self.st.guards[b][i] {
                     let mut next_facts = facts.clone();
@@ -5184,7 +5391,7 @@ impl<'a> Analyzer<'a> {
         //    so we never create spurious dependencies on earlier loops' scratch VGPRs!
         if matches!(reg, Reg::V(_))
             && (self.uses_disjoint_from_entry(v, loop_all, entry_block, lifted, lifted_blocks)
-                || self.is_dead_bvh_scratch_liveout(v, reg, nodes, loop_all, tri_hit, lifted, lifted_blocks))
+                || self.is_dead_bvh_scratch_liveout(v, reg, nodes, loop_all, entry_block, tri_hit, lifted, lifted_blocks))
         {
             return Some(RayOutputBinding {
                 value: v,
@@ -5195,6 +5402,61 @@ impl<'a> Analyzer<'a> {
 
         // Unclassified live-out: fail-safe reject!
         None
+    }
+
+    /// Fast O(V) structural dead-value check (no BDD queries): returns `true` when `root`
+    /// never reaches any operand read, partial write, or already-lifted loop outside
+    /// `loop_all | lifted_blocks`, stopping at unguarded overwrites.
+    fn is_structurally_dead_outside(
+        &self,
+        root: Value,
+        loop_all: &HashSet<usize>,
+        lifted: &[RayLoop],
+        lifted_blocks: &HashSet<usize>,
+    ) -> bool {
+        let mut seen: HashSet<Value> = HashSet::new();
+        let mut work: Vec<Value> = vec![root];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if lifted.iter().any(|other| ray_loop_reads_value(other, v)) {
+                return false;
+            }
+            for &(b, idx_opt) in &self.uses[v.0 as usize] {
+                if loop_all.contains(&b) || lifted_blocks.contains(&b) {
+                    continue;
+                }
+                let Some(i) = idx_opt else {
+                    for phi in &self.p.blocks[b].phis {
+                        if phi.args.contains(&v) {
+                            work.push(phi.value);
+                        }
+                    }
+                    continue;
+                };
+                let inst = &self.p.blocks[b].insts[i];
+                let ops = operand_reads(self.p, inst);
+                if inst.reads.iter().any(|&(r, rv)| rv == v && ops.contains(&r)) {
+                    return false;
+                }
+                let is_partial = inst.name() == "v_writelane_b32"
+                    || matches!(&inst.fields, Fields::Valu(f) if f.sdwa.is_some());
+                if is_partial {
+                    return false;
+                }
+                if self.st.guards[b][i].is_some() {
+                    for &(r, rv) in &inst.reads {
+                        if rv == v
+                            && let Some(w) = inst.write(r)
+                        {
+                            work.push(w);
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Returns `true` if every post-loop operand use of `root` (outside `loop_all` and
@@ -5208,18 +5470,36 @@ impl<'a> Analyzer<'a> {
         lifted: &[RayLoop],
         lifted_blocks: &HashSet<usize>,
     ) -> bool {
+        if self.is_structurally_dead_outside(root, loop_all, lifted, lifted_blocks) {
+            return true;
+        }
         let entry_reach = self.st.reach[entry_block];
-        let mut seen: HashSet<(Value, Vec<(Bool, bool)>)> = HashSet::new();
-        let mut work: Vec<(Value, Vec<(Bool, bool)>)> = vec![(root, vec![(entry_reach, true)])];
-        let mut steps = 0usize;
-        while let Some((v, facts)) = work.pop() {
-            steps += 1;
-            if steps > 256 {
-                return false;
+        // Per-Value meet-over-paths join: intersecting `facts` across paths reaching `v` is a
+        // sound over-approximation (`(∧F1 ∨ ∧F2) => ∧(F1 ∩ F2)`) whose lattice height is bounded
+        // by `|facts|`, eliminating exponential CFG-diamond blowup without arbitrary visit caps.
+        let mut best_facts: HashMap<Value, Vec<(Bool, bool)>> = HashMap::new();
+        let mut work: Vec<Value> = Vec::new();
+        let enqueue = |v: Value,
+                       nf: Vec<(Bool, bool)>,
+                       best: &mut HashMap<Value, Vec<(Bool, bool)>>,
+                       work: &mut Vec<Value>| {
+            match best.get_mut(&v) {
+                None => {
+                    best.insert(v, nf);
+                    work.push(v);
+                }
+                Some(cur) => {
+                    let prev_len = cur.len();
+                    cur.retain(|f| nf.contains(f));
+                    if cur.len() < prev_len {
+                        work.push(v);
+                    }
+                }
             }
-            if !seen.insert((v, facts.clone())) {
-                continue;
-            }
+        };
+        enqueue(root, vec![(entry_reach, true)], &mut best_facts, &mut work);
+        while let Some(v) = work.pop() {
+            let facts = best_facts[&v].clone();
             if lifted.iter().any(|other| {
                 ray_loop_reads_value(other, v)
                     && self
@@ -5236,6 +5516,10 @@ impl<'a> Analyzer<'a> {
                         if !phi.args.contains(&v) {
                             continue;
                         }
+                        if phi.args.iter().all(|&a| a == v) {
+                            enqueue(phi.value, facts.clone(), &mut best_facts, &mut work);
+                            continue;
+                        }
                         if let Some(margs) = self.st.phi_masks.get(&phi.value) {
                             for (&arg, &mb) in phi.args.iter().zip(margs) {
                                 if arg != v {
@@ -5246,7 +5530,7 @@ impl<'a> Analyzer<'a> {
                                     next_facts.push((mb, true));
                                 }
                                 if self.bools_meet(&next_facts) {
-                                    work.push((phi.value, next_facts));
+                                    enqueue(phi.value, next_facts, &mut best_facts, &mut work);
                                 }
                             }
                         } else {
@@ -5256,7 +5540,7 @@ impl<'a> Analyzer<'a> {
                                 }
                                 let next_facts = self.edge_facts(pred, b, &facts);
                                 if self.bools_meet(&next_facts) {
-                                    work.push((phi.value, next_facts));
+                                    enqueue(phi.value, next_facts, &mut best_facts, &mut work);
                                 }
                             }
                         }
@@ -5269,7 +5553,16 @@ impl<'a> Analyzer<'a> {
                     .reads
                     .iter()
                     .any(|&(r, rv)| rv == v && ops.contains(&r));
-                if !is_op_read {
+                if is_op_read {
+                    let mut check = facts.clone();
+                    check.push((self.st.reach[b], true));
+                    if let Some(g) = self.st.guards[b][i] {
+                        check.push((g, true));
+                    }
+                    if self.bools_meet(&check) {
+                        return false;
+                    }
+                } else {
                     // Partial-register / single-lane writes preserve bits/lanes of `old`
                     // even when active; conservatively reject.
                     let is_partial = inst.name() == "v_writelane_b32"
@@ -5277,40 +5570,32 @@ impl<'a> Analyzer<'a> {
                     if is_partial {
                         return false;
                     }
-                    if let Some(g) = self.st.guards[b][i] {
-                        // A guarded VGPR write lowers to `select(g, new, old)`, so `old` (`v`)
-                        // survives into `w` only in lanes where `g == false`.
-                        // Inside a 1-block GFX10 waterfall loop (`v_readfirstlane` + `s_andn2_wrexec`),
-                        // every lane active on entry (`reach[b]`) executes the body once, so a full
-                        // write to a register never operand-read in `b` kills `old` on all `reach[b]` lanes!
-                        let kill_cond = if self.is_waterfall_kill_block(b, v) {
-                            self.st.reach[b]
-                        } else {
-                            g
-                        };
-                        let mut next_facts = facts.clone();
-                        if !next_facts.contains(&(kill_cond, false)) {
-                            next_facts.push((kill_cond, false));
-                        }
-                        if self.bools_meet(&next_facts) {
-                            for &(r, rv) in &inst.reads {
-                                if rv == v
-                                    && let Some(w) = inst.write(r)
-                                {
-                                    work.push((w, next_facts.clone()));
-                                }
+                }
+                if let Some(g) = self.st.guards[b][i] {
+                    // A guarded VGPR write lowers to `select(g, new, old)`, so `old` (`v`)
+                    // survives into `w` in lanes where `g == false` — even when `v` is ALSO
+                    // read as an operand of `inst` (e.g. `v_add_f32 v11, v11, v29` under guard `g`).
+                    // Inside a 1-block GFX10 waterfall loop (`v_readfirstlane` + `s_andn2_wrexec`),
+                    // every lane active on entry (`reach[b]`) executes the body once, so a full
+                    // write to a register never operand-read in `b` kills `old` on all `reach[b]` lanes!
+                    let kill_cond = if !is_op_read && self.is_waterfall_kill_block(b, v) {
+                        self.st.reach[b]
+                    } else {
+                        g
+                    };
+                    let mut next_facts = facts.clone();
+                    if !next_facts.contains(&(kill_cond, false)) {
+                        next_facts.push((kill_cond, false));
+                    }
+                    if self.bools_meet(&next_facts) {
+                        for &(r, rv) in &inst.reads {
+                            if rv == v
+                                && let Some(w) = inst.write(r)
+                            {
+                                enqueue(w, next_facts.clone(), &mut best_facts, &mut work);
                             }
                         }
                     }
-                    continue;
-                }
-                let mut check = facts.clone();
-                check.push((self.st.reach[b], true));
-                if let Some(g) = self.st.guards[b][i] {
-                    check.push((g, true));
-                }
-                if self.bools_meet(&check) {
-                    return false;
                 }
             }
         }
@@ -5352,6 +5637,7 @@ impl<'a> Analyzer<'a> {
         reg: Reg,
         nodes: &HashSet<usize>,
         loop_all: &HashSet<usize>,
+        entry_block: usize,
         tri_hit: &TriangleHitInfo,
         lifted: &[RayLoop],
         lifted_blocks: &HashSet<usize>,
@@ -5428,10 +5714,35 @@ impl<'a> Analyzer<'a> {
                     if inst.reads.iter().any(|&(r, rv)| rv == v && ops.contains(&r)) {
                         return false;
                     }
+                    if self.st.guards[b][i].is_some() {
+                        for &(r, rv) in &inst.reads {
+                            if rv == v
+                                && let Some(w) = inst.write(r)
+                                && !self.uses_disjoint_from_entry(
+                                    w,
+                                    loop_all,
+                                    entry_block,
+                                    lifted,
+                                    lifted_blocks,
+                                )
+                            {
+                                return false;
+                            }
+                        }
+                    }
                 }
                 None => {
                     for phi in &self.p.blocks[b].phis {
-                        if phi.args.contains(&v) && phi.args.iter().all(|&a| a == v) {
+                        if phi.args.contains(&v)
+                            && (phi.args.iter().all(|&a| a == v)
+                                || !self.uses_disjoint_from_entry(
+                                    phi.value,
+                                    loop_all,
+                                    entry_block,
+                                    lifted,
+                                    lifted_blocks,
+                                ))
+                        {
                             return false;
                         }
                     }
@@ -7779,7 +8090,7 @@ impl<'a> Analyzer<'a> {
         let mut steps = 0usize;
         while let Some((v, facts)) = work.pop() {
             steps += 1;
-            if steps > 256 {
+            if steps > 2048 {
                 return false;
             }
             if !seen.insert((v, facts.clone())) {
@@ -8684,36 +8995,21 @@ struct EarlyQ1 {
 
 /// Completes Pass 1's out-of-loop `Committed*` `AnyHit` check for an un-fused `fno_spec` loop:
 /// terminates `p1_tail_blk` with `CondBr(p1_accept, spec.after_blk, spec.p2_trace_blk)` and
-/// populates `p2_from_p1_phi`, `p2_t1_phi`, and `final_t_phi`.
+/// populates `p2_from_p1_phi` and `final_t_phi`.
 pub(crate) fn finish_fno_spec_pass1(
     s: &mut Shader,
     spec: &SpeculativeAnyHit,
     p1_tail_blk: usize,
     p1_accept: V,
 ) {
-    let (reject_target, reject_pred, p1_t_for_p2) = if spec.defer_p1_t_to_reject {
-        let p1_reject_blk = s.m.new_block();
-        // Demand-driven Pass 1 `COMMITTED_RAY_T(rq)` read ONLY on Pass 1 reject, strictly
-        // BEFORE `TraceRayInline(p2)` in `p2_trace_blk` (Guard 4 compliant).
-        let deferred_t = s.ray_query_state_f32(p1_reject_blk, rq_op::COMMITTED_RAY_T, spec.rq);
-        s.m.terminate(p1_reject_blk, Term::Br(spec.p2_trace_blk));
-        (p1_reject_blk, p1_reject_blk, Some(deferred_t))
-    } else {
-        (spec.p2_trace_blk, p1_tail_blk, spec.p1_t_f32)
-    };
     s.m.terminate(
         p1_tail_blk,
-        Term::CondBr(p1_accept, spec.after_blk, reject_target),
+        Term::CondBr(p1_accept, spec.after_blk, spec.p2_trace_blk),
     );
     if let (Some(fp1), Some(bypass)) = (spec.p2_from_p1_phi, spec.dyn_bypass_blk) {
         let true_v = s.m.bool(true);
         let false_v = s.m.bool(false);
-        s.m.set_phi(fp1, vec![(true_v, reject_pred), (false_v, bypass)]);
-    }
-    if let (Some(t1_phi), Some(p1_t), Some(bypass)) =
-        (spec.p2_t1_phi, p1_t_for_p2, spec.dyn_bypass_blk)
-    {
-        s.m.set_phi(t1_phi, vec![(p1_t, reject_pred), (spec.t_min_f32, bypass)]);
+        s.m.set_phi(fp1, vec![(true_v, p1_tail_blk), (false_v, bypass)]);
     }
     if let Some((final_t, t_max_i, p2_t)) = spec.final_t_phi {
         let p1_t_i = spec.p1_t_i32.expect("p1_t_i32 for final_t_phi");
@@ -9058,7 +9354,7 @@ fn emit_trace_body(
         let p2_done_blk = s.m.new_block();
         let after_blk = s.m.new_block();
 
-        let (dyn_flags_p2, dyn_bypass_blk, dyn_flags_raw) = match rl.ray_flags {
+        let (dyn_flags_p2, dyn_bypass_blk) = match rl.ray_flags {
             RayInput::Const(orig_f) => {
                 let dyn_flags_p1 = s.m.i32(
                     ((orig_f & !ray_flag::FORCE_NON_OPAQUE) | ray_flag::FORCE_OPAQUE)
@@ -9076,7 +9372,7 @@ fn emit_trace_body(
                     t_max,
                 );
                 s.m.terminate(start_blk, Term::Br(p1_proceed_blk));
-                (s.m.i32(orig_f & !inputs.group_const_flags), None, None)
+                (s.m.i32(orig_f & !inputs.group_const_flags), None)
             }
             RayInput::Val(_) | RayInput::ShiftedMask(_) => {
                 let dyn_f = inputs.ray_flags.unwrap_or_else(|| s.m.i32(0));
@@ -9123,7 +9419,7 @@ fn emit_trace_body(
                 } else {
                     dyn_f
                 };
-                (p2_flags, Some(start_blk), Some(dyn_f))
+                (p2_flags, Some(start_blk))
             }
         };
 
@@ -9134,14 +9430,6 @@ fn emit_trace_body(
         let one = s.m.i32(1);
         let p1_hit = s.m.cmp(p1_check_blk, pred::EQ, p1_status, one);
         s.m.terminate(p1_check_blk, Term::CondBr(p1_hit, p1_bridge_blk, after_blk));
-
-        // Guard 2 (`ACCEPT_FIRST_HIT` Ban): `nextafter_down(t1)` is ONLY legal when
-        // `!ah.accept_first_hit` AND `(flags & ACCEPT_FIRST_HIT_AND_END_SEARCH) == 0`.
-        let allow_prefix_skip = !ah.accept_first_hit
-            && match rl.ray_flags {
-                RayInput::Const(orig_f) => (orig_f & ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH) == 0,
-                RayInput::Val(_) | RayInput::ShiftedMask(_) => true,
-            };
 
         let needs_committed_ray_t = rl
             .outputs
@@ -9154,17 +9442,12 @@ fn emit_trace_body(
 
         // Demand-driven `p1_bridge_blk` materialization (`R2-F`): read `COMMITTED_RAY_T(rq)`
         // in `p1_bridge_blk` ONLY when Pass 1's `AnyHit` body or post-loop outputs actually use it.
-        // When only Pass 2's prefix skip needs `p1_t`, defer the `COMMITTED_RAY_T(rq)` read out of
-        // `p1_bridge_blk` onto the Pass-1-reject path (strictly before `TraceRayInline(p2)`).
-        let p1_needs_t_eagerly = needs_committed_ray_t || ah_reads_ray_t;
-        let (p1_t_f32, p1_t_i32) = if p1_needs_t_eagerly {
+        let p1_t_i32 = if needs_committed_ray_t || ah_reads_ray_t {
             let tf = s.ray_query_state_f32(p1_bridge_blk, rq_op::COMMITTED_RAY_T, rq);
-            let ti = s.m.cast(p1_bridge_blk, Cast::Bitcast, tf, i32t);
-            (Some(tf), Some(ti))
+            Some(s.m.cast(p1_bridge_blk, Cast::Bitcast, tf, i32t))
         } else {
-            (None, None)
+            None
         };
-        let defer_p1_t_to_reject = allow_prefix_skip && !p1_needs_t_eagerly && dyn_bypass_blk.is_some();
 
         // Materialize Pass 1's `AnyHit` inputs directly from `Committed*` + `init_vals` in
         // `p1_bridge_blk` (strictly outside Pass 2's loop; zero `spec_phi`). Only emit
@@ -9200,48 +9483,12 @@ fn emit_trace_body(
         }
 
         // Pass 2 preheader (`p2_trace_blk`): strictly OUTSIDE Pass 2's `while (Proceed())` loop.
+        // Always start Pass 2 at the original `t_min`: hardware RTUs shift `origin' = origin + tMin * dir`,
+        // so advancing `t_min` to `nextafter_down(t1)` rounds past `t1` at world-space coordinates (`|origin| >> t1`),
+        // dropping rejected `AnyHit` state updates and coplanar accepted hits at `t1`.
         let i1t = s.t.i1;
         let p2_from_p1_phi =
-            (dyn_bypass_blk.is_some() && (needs_committed_ray_t || allow_prefix_skip))
-                .then(|| s.m.phi(p2_trace_blk, i1t));
-        let p2_t1_phi = (dyn_bypass_blk.is_some() && allow_prefix_skip)
-            .then(|| s.m.phi(p2_trace_blk, f32t));
-
-        // Exact `nextafter_down(t1)` prefix skip with Guard 1 (NaN Underflow: `t1 > tMin && t1 > 0.0`)
-        // and Guard 2 (`ACCEPT_FIRST_HIT` ban, including dynamic flag check when `ray_flags` is dynamic).
-        let t_min_p2 = if allow_prefix_skip {
-            let t1 = if let Some(phi) = p2_t1_phi {
-                phi
-            } else if let Some(tf) = p1_t_f32 {
-                tf
-            } else {
-                // Static flags + Pass 1 reject only: `p2_trace_blk` is entered strictly from
-                // Pass 1 reject while `rq` still holds Pass 1's pure-opaque committed hit
-                // (before `TraceRayInline(p2)` below; Guard 4 compliant).
-                s.ray_query_state_f32(p2_trace_blk, rq_op::COMMITTED_RAY_T, rq)
-            };
-            let f_zero = s.m.f32(0.0f32.to_bits());
-            let gt_tmin = s.m.cmp(p2_trace_blk, pred::OGT, t1, t_min);
-            let gt_zero = s.m.cmp(p2_trace_blk, pred::OGT, t1, f_zero);
-            let mut ok_skip = s.m.bin(p2_trace_blk, Bin::And, gt_tmin, gt_zero);
-            if let Some(fp1) = p2_from_p1_phi {
-                ok_skip = s.m.bin(p2_trace_blk, Bin::And, ok_skip, fp1);
-            }
-            if let Some(dyn_f) = dyn_flags_raw {
-                let afh_m = s.m.i32(ray_flag::ACCEPT_FIRST_HIT_AND_END_SEARCH);
-                let zero = s.m.i32(0);
-                let afh_bits = s.m.bin(p2_trace_blk, Bin::And, dyn_f, afh_m);
-                let no_afh = s.m.cmp(p2_trace_blk, pred::EQ, afh_bits, zero);
-                ok_skip = s.m.bin(p2_trace_blk, Bin::And, ok_skip, no_afh);
-            }
-            let t1_bits = s.m.cast(p2_trace_blk, Cast::Bitcast, t1, i32t);
-            let prev_bits = s.m.bin(p2_trace_blk, Bin::Sub, t1_bits, one);
-            let prev_f = s.m.cast(p2_trace_blk, Cast::Bitcast, prev_bits, f32t);
-            let clamped = s.op(p2_trace_blk, "binary.f32", Attr::ReadNone, f32t, 35, &[t_min, prev_f]);
-            s.m.select(p2_trace_blk, ok_skip, clamped, t_min)
-        } else {
-            t_min
-        };
+            (dyn_bypass_blk.is_some() && needs_committed_ray_t).then(|| s.m.phi(p2_trace_blk, i1t));
 
         s.ray_query_trace_inline(
             p2_trace_blk,
@@ -9250,7 +9497,7 @@ fn emit_trace_body(
             dyn_flags_p2,
             mask,
             origin,
-            t_min_p2,
+            t_min,
             dir,
             t_max,
         );
@@ -9476,15 +9723,10 @@ fn emit_trace_body(
             spec: Some(SpeculativeAnyHit {
                 p1_bridge_blk,
                 p1_cand_outs,
-                p1_t_f32,
                 p1_t_i32,
-                rq,
-                defer_p1_t_to_reject,
                 p1_check_blk,
                 dyn_bypass_blk,
-                t_min_f32: t_min,
                 p2_from_p1_phi,
-                p2_t1_phi,
                 p2_t_track,
                 p2_trace_blk,
                 p2_exit_blk,
@@ -10713,22 +10955,23 @@ mod tests {
             !is_front_back_two_pass_eligible(&rl),
             "FrontBackTrack two-pass must be opt-in (off by default for TRIANGLE_CULL_DISABLE parity)"
         );
-        // Default mask-split (`0x02`) clears FORCE_NON_OPAQUE on the shared handle so Pass A/B can use FORCE_OPAQUE;
-        // disabling mask-split (`Some(0)`) preserves FORCE_NON_OPAQUE for the single-pass Proceed() fallback.
+        // Default (`split_mask == 0`, mirror TLAS off when raw_views == 0) preserves FORCE_NON_OPAQUE
+        // so no guest mask bit (such as 0x02 in 0xDA) is hijacked; opt-in mask-split (`Some(0x02)`)
+        // clears FORCE_NON_OPAQUE on the shared handle so Pass A/B can use FORCE_OPAQUE.
+        let prev_mirror = super::super::lower::TEST_NATIVE_RT_MIRROR_TLAS.replace(Some(false));
         assert_eq!(
             effective_const_ray_flags(&rl),
-            Some(flags & !ray_flag::FORCE_NON_OPAQUE),
-            "default mask-split FrontBackTrack clears FORCE_NON_OPAQUE"
-        );
-        let prev_split = super::super::lower::TEST_NATIVE_RT_FBT_SPLIT_MASK.replace(Some(0));
-        let prev_mirror = super::super::lower::TEST_NATIVE_RT_MIRROR_TLAS.replace(Some(false));
-        let nosplit_flags = effective_const_ray_flags(&rl);
-        super::super::lower::TEST_NATIVE_RT_MIRROR_TLAS.set(prev_mirror);
-        super::super::lower::TEST_NATIVE_RT_FBT_SPLIT_MASK.set(prev_split);
-        assert_eq!(
-            nosplit_flags,
             Some(flags),
-            "non-split FrontBackTrack preserves FORCE_NON_OPAQUE"
+            "default non-split FrontBackTrack preserves FORCE_NON_OPAQUE"
+        );
+        let prev_split = super::super::lower::TEST_NATIVE_RT_FBT_SPLIT_MASK.replace(Some(0x02));
+        let split_flags = effective_const_ray_flags(&rl);
+        super::super::lower::TEST_NATIVE_RT_FBT_SPLIT_MASK.set(prev_split);
+        super::super::lower::TEST_NATIVE_RT_MIRROR_TLAS.set(prev_mirror);
+        assert_eq!(
+            split_flags,
+            Some(flags & !ray_flag::FORCE_NON_OPAQUE),
+            "opt-in mask-split FrontBackTrack clears FORCE_NON_OPAQUE"
         );
         let two_pass_flags = (flags & !ray_flag::FORCE_NON_OPAQUE) | ray_flag::FORCE_OPAQUE;
         let mirror_flags = flags & !ray_flag::FORCE_NON_OPAQUE;
@@ -12347,9 +12590,7 @@ mod tests {
 
         // Demand-driven check: `p1_bridge_blk` MUST NOT emit `COMMITTED_RAY_T` or any other
         // unused `COMMITTED_*` intrinsic when neither Pass 1 AnyHit nor outputs consume them!
-        assert!(spec.p1_t_f32.is_none());
         assert!(spec.p1_t_i32.is_none());
-        assert!(!spec.defer_p1_t_to_reject);
         assert!(spec.p2_t_track.is_none());
 
         s.m.terminate(spec.p1_bridge_blk, Term::Br(p1_body));
@@ -12418,8 +12659,8 @@ mod tests {
         let pend2 = em2.pending_anyhit.expect("pending anyhit dyn");
         let spec2 = pend2.spec.expect("spec dyn");
         super::super::lower::TEST_NATIVE_RT_FNO_MODE.set(prev_fno2);
-        assert!(spec2.p1_t_f32.is_none());
-        assert!(spec2.defer_p1_t_to_reject);
+        assert!(spec2.p1_t_i32.is_none());
+        assert!(spec2.p2_from_p1_phi.is_none());
         s2.m.terminate(spec2.p1_bridge_blk, Term::Br(p1_b2));
         let (pb1, g1d) = emit_ray_meta_load(&mut s2, p1_b2, rq2, false, RayMetaKind::GeometryIndexShl8, 1, None);
         let acc1 = s2.m.cmp(pb1, pred::NE, g1d[0], z2);
@@ -12542,5 +12783,50 @@ mod tests {
             v.validate(&mut dxbc)
                 .expect("fbt_two_pass with WaveActiveAnyTrue Pass-B guard must pass dxil.dll validation");
         }
+    }
+
+    #[test]
+    fn uses_disjoint_tracks_guarded_read_write_passthrough() {
+        // Regression test for the `36f04a4ed0ad1d9b` (`V(11)` / `id+1`) miscompilation:
+        //   B0: v_cmp_eq_u32 vcc, 0, v0; s_and_saveexec_b32 s0, vcc_lo; s_cbranch_execz -> B2
+        //   B1 (lanes v0 == 0): v_mov_b32 v1, 1
+        //   B2 (merge): s_andn2_b32 exec_lo, s0, vcc_lo  (lanes v0 != 0, disjoint from B1!)
+        //               v_add_f32 v1, v1, v2             (guarded read+write of v1!)
+        //               s_mov_b32 exec_lo, s0            (restore all lanes)
+        //               v_mov_b32 v3, v1                 (reads B1's v1 on v0 == 0 lanes!)
+        //               s_endpgm
+        // Even though B2[1]'s operand read of `v1` is disjoint from B1 (`v0 == 0`), the
+        // guarded write preserves B1's `v1` on `!g` lanes, so `uses_disjoint_from_entry` MUST
+        // propagate through `v_add_f32` to see the downstream read at `v_mov_b32 v3, v1`!
+        let words: &[u32] = &[
+            0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+            0xBE80_3C6A, // s_and_saveexec_b32 s0, vcc_lo
+            0xBF88_0001, // s_cbranch_execz -> +1 dword (skip B1)
+            0x7E02_0281, // B1: v_mov_b32 v1, 1
+            0x8A7E_6A00, // B2: s_andn2_b32 exec_lo, s0, vcc_lo
+            0x0602_0501, //     v_add_f32 v1, v1, v2
+            0xBEFE_0300, //     s_mov_b32 exec_lo, s0
+            0x7E06_0301, //     v_mov_b32 v3, v1
+            0xBF81_0000, //     s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let prog = crate::ir::build(&code, false, 16).unwrap();
+        let st = crate::structure::structure(&prog).unwrap();
+        let res = crate::resource::track(&prog, &[], crate::native::HwStage::Cs, Some(&st)).unwrap();
+        let scalar = HashMap::new();
+        let analyzer = Analyzer::new(&prog, &st, &res, &scalar);
+        let b1_v1 = prog.blocks[1].insts[0]
+            .write(Reg::V(1))
+            .expect("B1 writes v1");
+        assert!(
+            st.guards[2][1].is_some(),
+            "v_add_f32 in B2 must be guarded on !vcc"
+        );
+        let loop_all: HashSet<usize> = [1].into_iter().collect();
+        let empty: HashSet<usize> = HashSet::new();
+        assert!(
+            !analyzer.uses_disjoint_from_entry(b1_v1, &loop_all, 1, &[], &empty),
+            "guarded read+write `v_add_f32 v1, v1, v2` must preserve `!g` passthrough to downstream read"
+        );
     }
 }

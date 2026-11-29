@@ -43,9 +43,9 @@ const TEXTURE_BLOCKS: [u64; 3] = [8 << 20, 16 << 20, 32 << 20];
 const STAGING_BLOCK: u64 = 16 << 20;
 
 /// Empty blocks kept per active class under pressure.
-const SPARE: usize = 2;
+const SPARE: usize = 1;
 /// Empty blocks kept per active class while the card has room (`room`).
-const SPARE_KEPT: usize = 4;
+const SPARE_KEPT: usize = 2;
 /// Empty staging blocks kept (`2 * 16 MiB = 32 MiB`).
 const STAGING_KEPT: usize = 2;
 
@@ -162,45 +162,70 @@ impl Ripe {
 /// Pieces cut from blocks that were not ripe, for want of a ripe one.
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
-/// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+/// The free ranges of a block: start and length, never two that touch, plus
+/// the running sum of free bytes for O(1) fullest-fit occupancy ranking.
+struct Ranges {
+    map: BTreeMap<u64, u64>,
+    free_bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges {
+            map: BTreeMap::from([(0, size)]),
+            free_bytes: size,
+        }
+    }
+
+    #[inline]
+    fn free_bytes(&self) -> u64 {
+        self.free_bytes
+    }
+
+    /// Whether any free range in this block can fit `len` bytes aligned to `align`.
+    fn can_fit(&self, len: u64, align: u64) -> bool {
+        if self.free_bytes < len {
+            return false;
+        }
+        self.map.iter().any(|(&start, &size)| {
+            let at = start.next_multiple_of(align);
+            at.checked_add(len).is_some_and(|end| end <= start + size)
+        })
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        let (start, size, at) = self.map.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
+            (at.checked_add(len).is_some_and(|end| end <= start + size)).then_some((start, size, at))
         })?;
-        self.0.remove(&start);
+        self.map.remove(&start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.map.insert(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.map.insert(at + len, start + size - at - len);
         }
+        self.free_bytes = self.free_bytes.saturating_sub(len);
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.free_bytes = self.free_bytes.saturating_add(len);
+        if let Some((&before, &size)) = self.map.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.map.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.map.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.map.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.free_bytes == size && self.map.get(&0) == Some(&size)
     }
 }
 
@@ -292,8 +317,10 @@ impl<B: Clone> Pool<B> {
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty. Allocates lowest-index-first so higher
-    /// blocks drain and reclaim promptly.
+    /// ahead too, when few are empty. Uses fullest-fit (highest occupancy that
+    /// fits, preferring non-empty blocks over empty spares and breaking ties by
+    /// lowest index) so new textures cluster into dense heaps and sparse heaps
+    /// drain naturally.
     fn take_ripe(
         &mut self,
         len: u64,
@@ -310,10 +337,47 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.reclaim(ripe.finished, SPARES.load(Ordering::Relaxed), false, dropped);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
+        let best_ripe = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let block = slot.as_ref()?;
+                if !ripe.is(block) || !block.free.can_fit(len, align) {
+                    return None;
+                }
+                let is_whole = block.free.whole(self.block_size);
+                Some(((is_whole, block.free.free_bytes(), i), i))
+            })
+            .min_by_key(|&(key, _)| key)
+            .map(|(_, i)| i);
+        let mut found = best_ripe.and_then(|i| {
+            let block = self.blocks[i].as_mut()?;
+            let was_whole = block.free.whole(self.block_size);
+            let start = block.free.take(len, align)?;
+            if was_whole {
+                self.sub_empty();
+            }
+            Some((i, start))
+        });
+        if found.is_none() && ripe.ahead > 0 {
+            // The oldest unripe block that fits, preferring fullest-fit on ties.
+            let best_unripe = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| {
+                    let block = slot.as_ref()?;
+                    if !block.free.can_fit(len, align) {
+                        return None;
+                    }
+                    let is_whole = block.free.whole(self.block_size);
+                    Some(((block.made, is_whole, block.free.free_bytes(), i), i))
+                })
+                .min_by_key(|&(key, _)| key)
+                .map(|(_, i)| i);
+            if let Some(i) = best_unripe
+                && let Some(block) = self.blocks[i].as_mut()
             {
                 let was_whole = block.free.whole(self.block_size);
                 if let Some(start) = block.free.take(len, align) {
@@ -321,25 +385,6 @@ impl<B: Clone> Pool<B> {
                         self.sub_empty();
                     }
                     found = Some((i, start));
-                    break;
-                }
-            }
-        }
-        if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            for (_, i) in unripe {
-                if let Some(block) = self.blocks[i].as_mut() {
-                    let was_whole = block.free.whole(self.block_size);
-                    if let Some(start) = block.free.take(len, align) {
-                        if was_whole {
-                            self.sub_empty();
-                        }
-                        found = Some((i, start));
-                        break;
-                    }
                 }
             }
         }
@@ -432,6 +477,8 @@ impl<B: Clone> Pool<B> {
         if sweep || any || most < previous {
             let mut spare = 0;
             let mut removed_empty = 0usize;
+            // Keep the lowest-indexed `most` empty blocks and drop higher-indexed
+            // empty blocks first so `self.blocks` stays compact.
             for slot in &mut self.blocks {
                 if slot.as_ref().is_some_and(|b| b.free.whole(self.block_size)) {
                     spare += 1;
@@ -443,6 +490,9 @@ impl<B: Clone> Pool<B> {
                     }
                 }
             }
+            while self.blocks.last().is_some_and(Option::is_none) {
+                self.blocks.pop();
+            }
             if removed_empty > 0 {
                 self.empty_blocks = self.empty_blocks.saturating_sub(removed_empty);
                 if let Some(counter) = self.empty_bytes {
@@ -450,6 +500,25 @@ impl<B: Clone> Pool<B> {
                 }
             }
         }
+    }
+
+    /// Counts `(active_blocks, sparse_blocks, sparse_free_bytes)` for non-empty
+    /// blocks whose occupancy is strictly below `max_occupancy_pct`%.
+    #[cfg(any(feature = "diagnostics", test))]
+    fn sparse_stats(&self, max_occupancy_pct: u64) -> (usize, usize, u64) {
+        let mut active = 0usize;
+        let mut sparse = 0usize;
+        let mut sparse_free = 0u64;
+        for block in self.blocks.iter().flatten() {
+            active += 1;
+            let free = block.free.free_bytes();
+            let used = self.block_size.saturating_sub(free);
+            if used > 0 && used.saturating_mul(100) < self.block_size.saturating_mul(max_occupancy_pct) {
+                sparse += 1;
+                sparse_free = sparse_free.saturating_add(free);
+            }
+        }
+        (active, sparse, sparse_free)
     }
 
     #[cfg(any(feature = "diagnostics", test))]
@@ -643,6 +712,92 @@ fn texture_alignment(small: bool) -> u64 {
     if small { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 }
 }
 
+/// Exact D3D12 4 KiB standard tile shape `(width, height, depth)` in texels
+/// for a DXGI format and resource dimension (`TEXTURE2D` or `TEXTURE3D`), or
+/// `None` for formats ineligible for 4 KiB small-resource alignment (planar,
+/// 96-bpp, unknown, or non-2D/3D).
+fn small_tile_shape(dim: D3D12_RESOURCE_DIMENSION, format: i32) -> Option<(u64, u64, u64)> {
+    // Classify format into (bpp_or_bc): 8, 16, 32, 64, 128 bpp, or BC1/BC4 (4), BC2/3/5/6/7 (8).
+    enum Kind {
+        Bpp8,
+        Bpp16,
+        Bpp32,
+        Bpp64,
+        Bpp128,
+        Bc4Bpp,
+        Bc8Bpp,
+    }
+    let kind = match format {
+        // 128-bit formats: R32G32B32A32_*
+        1..=4 => Kind::Bpp128,
+        // 96-bit formats (5..=8): ineligible for 4 KiB small alignment
+        // 64-bit formats: R16G16B16A16_*, R32G32_*
+        9..=18 => Kind::Bpp64,
+        // 32-bit formats: R10G10B10A2_*, R11G11B10_FLOAT, R8G8B8A8_*, R16G16_*,
+        // R32_*, R24G8_*, R9G9B9E5_*, B8G8R8A8_*, B8G8R8X8_*
+        23..=45 | 67 | 87..=93 => Kind::Bpp32,
+        // 16-bit formats: R8G8_*, R16_*, B5G6R5, B5G5R5A1, B4G4R4A4
+        48..=59 | 85 | 86 | 115 => Kind::Bpp16,
+        // 8-bit formats: R8_*, A8_UNORM
+        60..=65 => Kind::Bpp8,
+        // BC1 (70..=72) and BC4 (79..=81): 8 bytes per 4x4 block (4 bpp)
+        70..=72 | 79..=81 => Kind::Bc4Bpp,
+        // BC2 (73..=75), BC3 (76..=78), BC5 (82..=84), BC6H (94..=96), BC7 (97..=99): 16 bytes/block (8 bpp)
+        73..=78 | 82..=84 | 94..=99 => Kind::Bc8Bpp,
+        _ => return None,
+    };
+    match dim {
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => Some(match kind {
+            Kind::Bpp8 | Kind::Bc8Bpp => (64, 64, 1),
+            Kind::Bpp16 => (64, 32, 1),
+            Kind::Bpp32 => (32, 32, 1),
+            Kind::Bpp64 => (32, 16, 1),
+            Kind::Bpp128 => (16, 16, 1),
+            Kind::Bc4Bpp => (128, 64, 1),
+        }),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => Some(match kind {
+            Kind::Bpp8 => (16, 16, 16),
+            Kind::Bpp16 => (16, 16, 8),
+            Kind::Bpp32 => (16, 8, 8),
+            Kind::Bpp64 => (8, 8, 8),
+            Kind::Bpp128 => (8, 8, 4),
+            Kind::Bc4Bpp => (32, 32, 8),
+            Kind::Bc8Bpp => (32, 32, 4),
+        }),
+        _ => None,
+    }
+}
+
+/// Pre-checks D3D12's 4 KiB small-resource placement rules before passing
+/// `Alignment = 4096` to `GetResourceAllocationInfo`, eliminating `id=1380`
+/// Debug Layer warnings on textures whose mip 0 exceeds 16 4 KiB tiles (64 KiB).
+pub(crate) fn can_use_small_alignment(desc: &D3D12_RESOURCE_DESC) -> bool {
+    if desc.SampleDesc.Count > 1 || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN {
+        return false;
+    }
+    let disallowed =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    if (desc.Flags & disallowed) != D3D12_RESOURCE_FLAG_NONE {
+        return false;
+    }
+    if desc.Width == 0 || desc.Height == 0 || desc.DepthOrArraySize == 0 {
+        return false;
+    }
+    let Some((tw, th, td)) = small_tile_shape(desc.Dimension, desc.Format.0) else {
+        return false;
+    };
+    let tiles_x = desc.Width.div_ceil(tw);
+    let tiles_y = u64::from(desc.Height).div_ceil(th);
+    let tiles_z = match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => u64::from(desc.DepthOrArraySize).div_ceil(td),
+        _ => u64::from(desc.DepthOrArraySize),
+    };
+    tiles_x
+        .checked_mul(tiles_y)
+        .and_then(|xy| xy.checked_mul(tiles_z))
+        .is_some_and(|tiles| tiles <= 16)
+}
+
 struct Recent {
     map: HashMap<usize, u64>,
     order: VecDeque<(usize, u64)>,
@@ -735,7 +890,7 @@ pub(crate) unsafe fn texture(
     // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = texture_alignment(small_placement());
+    d.Alignment = texture_alignment(small_placement() && can_use_small_alignment(&d));
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
@@ -839,7 +994,65 @@ mod tests {
         assert_eq!(TEXTURE_BLOCKS, [8 << 20, 16 << 20, 32 << 20]);
         assert_eq!(STAGING_BLOCK, 16 << 20);
         assert_eq!(STAGING_KEPT, 2);
-        assert_eq!(SPARE_KEPT, 4);
+        assert_eq!(SPARE_KEPT, 2);
+        assert_eq!(SPARE, 1);
+    }
+
+    #[test]
+    fn small_alignment_precheck_matches_d3d12_tile_rules() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT, DXGI_FORMAT_A8_UNORM, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM_SRGB,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_SAMPLE_DESC,
+        };
+        let tex2d = |w, h, array, fmt: DXGI_FORMAT| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: array,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let tex3d = |w, h, d, fmt: DXGI_FORMAT| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: d,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        // Exact D3D12 id=1380 offenders from debug log:
+        assert!(!can_use_small_alignment(&tex2d(1024, 1024, 1, DXGI_FORMAT_A8_UNORM)));
+        assert!(!can_use_small_alignment(&tex3d(17, 17, 17, DXGI_FORMAT_R16G16B16A16_FLOAT)));
+        assert!(!can_use_small_alignment(&tex2d(512, 512, 1, DXGI_FORMAT_BC1_UNORM)));
+        assert!(!can_use_small_alignment(&tex2d(512, 512, 1, DXGI_FORMAT_BC3_UNORM_SRGB)));
+
+        // Valid <= 16-tile small textures:
+        assert!(can_use_small_alignment(&tex3d(16, 16, 16, DXGI_FORMAT_R16G16B16A16_FLOAT)));
+        assert!(can_use_small_alignment(&tex2d(256, 256, 1, DXGI_FORMAT_BC1_UNORM)));
+        assert!(can_use_small_alignment(&tex2d(256, 256, 1, DXGI_FORMAT_BC3_UNORM_SRGB)));
+        assert!(can_use_small_alignment(&tex2d(128, 128, 1, DXGI_FORMAT_R8G8B8A8_UNORM)));
+        assert!(!can_use_small_alignment(&tex2d(128, 128, 2, DXGI_FORMAT_R8G8B8A8_UNORM)));
+
+        // Disallowed flags, MSAA, layouts, and 96-bpp format:
+        let mut rt = tex2d(64, 64, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+        rt.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!can_use_small_alignment(&rt));
+        let mut dsv = tex2d(64, 64, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+        dsv.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(!can_use_small_alignment(&dsv));
+        let mut msaa = tex2d(64, 64, 1, DXGI_FORMAT_R8G8B8A8_UNORM);
+        msaa.SampleDesc.Count = 4;
+        assert!(!can_use_small_alignment(&msaa));
+        assert!(!can_use_small_alignment(&tex2d(16, 16, 1, DXGI_FORMAT_R32G32B32_FLOAT)));
     }
 
     /// What the pool's letting go of a block relies on: a texture placed in
@@ -1096,5 +1309,48 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn fullest_fit_packs_dense_blocks_and_reclaims_spares_at_two() {
+        let block = 8 << 20;
+        let mut pool: Pool<u32> = Pool::new(block, 0, SPARE_KEPT, None);
+        let mut dropped = Vec::new();
+        let next_id = std::cell::Cell::new(0u32);
+        let make = || {
+            next_id.set(next_id.get() + 1);
+            Some(next_id.get())
+        };
+        // Fill block 0 with two 4 MiB pieces, block 1 with two 4 MiB pieces.
+        let (b0_a, _, _) = pool.take(4 << 20, 4096, 0, 0, &mut dropped, make).unwrap();
+        let (b0_b, _, _) = pool.take(4 << 20, 4096, 0, 0, &mut dropped, make).unwrap();
+        let (b1_a, _, _) = pool.take(4 << 20, 4096, 0, 0, &mut dropped, make).unwrap();
+        let (b1_b, _, _) = pool.take(4 << 20, 4096, 0, 0, &mut dropped, make).unwrap();
+        assert_eq!((b0_a.block, b0_b.block, b1_a.block, b1_b.block), (0, 0, 1, 1));
+        // Free 4 MiB in block 0 (50% full -> 4 MiB free) and 2 MiB-equivalent? Instead
+        // split block 1 into 2 MiB + 2 MiB so block 1 is 75% full (2 MiB free) while
+        // block 0 is 50% full (4 MiB free).
+        pool.give(b0_a, 1);
+        pool.give(b1_a, 1);
+        pool.reclaim(1, SPARE_KEPT, false, &mut dropped);
+        // Take 2 MiB: both block 0 and block 1 have 4 MiB free -> tie goes to block 0 (now 6 MiB used, 2 MiB free).
+        let (p_dense, _, _) = pool.take(2 << 20, 4096, 0, 1, &mut dropped, make).unwrap();
+        assert_eq!(p_dense.block, 0);
+        // Now block 0 has 2 MiB free (75% occupied) and block 1 has 4 MiB free (50% occupied).
+        // Next 2 MiB allocation MUST pick fullest-fit block 0 so block 1 drains naturally!
+        let (p_fill, _, _) = pool.take(2 << 20, 4096, 0, 1, &mut dropped, make).unwrap();
+        assert_eq!(p_fill.block, 0, "fullest-fit must pack into denser block 0 instead of sparser block 1");
+        assert_eq!(pool.sparse_stats(60), (2, 1, 4 << 20));
+
+        // Add 4 empty spare blocks: reclaim with SPARE_KEPT=2 keeps only 2 empty blocks + 2 occupied.
+        for _ in 0..4 {
+            let id = make().unwrap();
+            pool.add(id, 0);
+        }
+        pool.reclaim(1, SPARE_KEPT, true, &mut dropped);
+        assert_eq!(dropped.len(), 2, "SPARE_KEPT=2 must drop excess empty blocks outside lock");
+        assert_eq!(pool.blocks(), 2 + SPARE_KEPT);
+        // Keep surviving pieces referenced to avoid unused warnings.
+        let _ = (b0_b, b1_b, p_dense, p_fill);
     }
 }

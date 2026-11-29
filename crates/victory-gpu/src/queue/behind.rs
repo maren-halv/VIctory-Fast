@@ -569,8 +569,10 @@ impl Work for Job {
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
-        // `CPU-09`: never delay the first kick to a cold/idle GPU by coalescing.
-        if most < 2 || !crate::host::flying() {
+        // `CPU-09`/`R3-D`: kick a single queued submission immediately when the GPU
+        // is idle, but coalesce consecutive submissions whenever a flight is active
+        // OR multiple submissions are already queued behind this one.
+        if !should_join_parts(most, crate::host::flying(), QUEUED.load(Relaxed)) {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
@@ -733,6 +735,14 @@ impl Work for Job {
     }
 }
 
+/// Whether `Job::take_along` should coalesce adjacent submissions on the same queue:
+/// requires `VICTORY_JOIN_PARTS >= 2` and either an active GPU flight (`flying`)
+/// or multiple submissions already queued (`queued >= 2`) so a cold GPU kick is
+/// never delayed for a single submission while back-to-back submissions still merge.
+fn should_join_parts(most: usize, flying: bool, queued: u64) -> bool {
+    most >= 2 && (flying || queued >= 2)
+}
+
 static LANE: Lane<Job> = Lane::new();
 
 /// Submissions and presents in the line that have not been given to the host
@@ -763,13 +773,13 @@ fn default_runs_most(limited_ram: bool) -> usize {
 }
 
 fn effective_runs_most(configured: usize, pressured: bool, critical: bool) -> usize {
-    // A full frame queues ~28 submissions; clamping below 32 under
-    // ordinary RAM pressure splits a single frame in half, stalls title
-    // recording threads (~14 ms/frame), and breaks `VICTORY_JOIN_PARTS`.
+    // A full frame queues ~28 submissions; keep at least 48 under non-critical
+    // RAM pressure (never slashing 64 -> 32) to prevent `wait_runs` stalls and
+    // preserve `VICTORY_JOIN_PARTS` batching.
     if critical {
         configured.min(16).max(1)
     } else if pressured {
-        configured.min(32).max(1)
+        configured.min(48).max(1)
     } else {
         configured.max(1)
     }
@@ -1319,9 +1329,29 @@ mod tests {
         assert_eq!(super::default_runs_most(true), 32);
         assert_eq!(super::default_runs_most(false), 64);
         assert_eq!(super::effective_runs_most(64, false, false), 64);
-        assert_eq!(super::effective_runs_most(64, true, false), 32);
+        assert_eq!(super::effective_runs_most(64, true, false), 48);
         assert_eq!(super::effective_runs_most(32, true, false), 32);
         assert_eq!(super::effective_runs_most(32, true, true), 16);
         assert_eq!(super::effective_runs_most(4, true, true), 4);
+    }
+
+    #[test]
+    fn pressured_runs_most_floors_at_least_48() {
+        // Non-critical RAM pressure must never slash a 64-submission depth down to 32.
+        assert!(super::effective_runs_most(64, true, false) >= 48);
+        assert!(super::effective_runs_most(128, true, false) >= 48);
+        assert_eq!(super::effective_runs_most(48, true, false), 48);
+    }
+
+    #[test]
+    fn join_parts_policy_coalesces_back_to_back_without_delaying_cold_kick() {
+        assert!(!super::should_join_parts(1, true, 10));
+        assert!(!super::should_join_parts(4, false, 1));
+        assert!(super::should_join_parts(4, true, 1));
+        assert!(super::should_join_parts(4, false, 2));
+        assert_eq!(crate::host::default_join_parts(None), 4);
+        assert_eq!(crate::host::default_join_parts(Some(1)), 1);
+        assert_eq!(crate::host::default_join_parts(Some(0)), 1);
+        assert_eq!(crate::host::default_join_parts(Some(8)), 8);
     }
 }

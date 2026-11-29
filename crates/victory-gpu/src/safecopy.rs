@@ -287,17 +287,22 @@ unsafe fn copy_bypassing_tripwire(dst: *mut u8, src: *const u8, len: usize) -> b
         while pos < run_end {
             let n = (run_end - pos).min(buf.len());
             let dst_ptr = unsafe { dst.add(pos - src_addr) };
-            if crate::shadow::read_tripwired_into(pos, &mut buf[..n]) {
-                // SAFETY: `buf` is valid readable stack memory; faults on `dst_ptr` trap cleanly.
-                if unsafe { victory_safe_copy(dst_ptr, buf.as_ptr(), n) } == 0 {
-                    return false;
+            match crate::shadow::read_tripwired_checked(pos, &mut buf[..n]) {
+                crate::shadow::TripwiredRead::Ok => {
+                    // SAFETY: `buf` is valid readable stack memory; faults on `dst_ptr` trap cleanly.
+                    if unsafe { victory_safe_copy(dst_ptr, buf.as_ptr(), n) } == 0 {
+                        return false;
+                    }
                 }
-            } else {
-                // Concurrent disarm race: fall back safely to direct guest copy.
-                ensure_not_tripwired(pos as *const u8, n);
-                // SAFETY: caller's contract.
-                if unsafe { victory_safe_copy(dst_ptr, pos as *const u8, n) } == 0 {
-                    return false;
+                crate::shadow::TripwiredRead::Mode2Decommitted
+                | crate::shadow::TripwiredRead::NotCovered => {
+                    // ST-6: never return zero-filled bytes for a decommitted Mode-2 piece
+                    // (or concurrent disarm race); disarm/demote first and read live memory.
+                    ensure_not_tripwired(pos as *const u8, n);
+                    // SAFETY: caller's contract.
+                    if unsafe { victory_safe_copy(dst_ptr, pos as *const u8, n) } == 0 {
+                        return false;
+                    }
                 }
             }
             pos += n;

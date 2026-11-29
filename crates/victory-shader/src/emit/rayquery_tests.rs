@@ -3072,3 +3072,364 @@ fn gpu_rayquery_front_back_track_mirror_tlas_arch13() {
         f32::from_bits(lane(3)[2])
     );
 }
+
+/// Permanent SW-BVH vs Native DXR differential hardware test covering large-world
+/// invariants that axis-aligned origin=(0,0,0) tests miss:
+/// - Non-zero world-space origins (~2000 m) and oblique ray directions
+/// - Speculative `FORCE_NON_OPAQUE` Pass 2 `tMin` exactness (regression guard against the
+///   RDNA 4 `nextafter_down(t1)` world-space rounding skip)
+/// - `AnyHit` `state_vars` across rejected triangles (`min_rejected_t`) and coplanar accepted hits
+/// - Front/back-face winding (`CommittedFrontFace`, `TRIANGLE_FRONT_COUNTERCLOCKWISE` / CW convention)
+/// - Instance masks (closer masked-out blocker instance must be ignored)
+#[test]
+fn gpu_rayquery_swbvh_vs_native_dxr_world_space_differential() {
+    use super::rayquery_lift::{
+        AnyHitInfo, AnyHitStateVar, CandidateInput, RayInput, RayLoop, RayLoopKind, RayMetaKind,
+        RayOutput, RayOutputBinding, RayTemplate, ResolvedRayInputs, emit_cand_input,
+        emit_ray_loop, emit_ray_meta_load, finish_fno_spec_pass1, ray_flag,
+    };
+    use crate::ir::Value;
+    use std::collections::HashMap;
+
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    if !has_raytracing_tier_1_1(&host) {
+        return;
+    }
+
+    // Large open-world coordinates (~2000 m) and oblique unit ray directions.
+    let origins: [[f32; 3]; 4] = [
+        [2137.31, -1489.73, 53.17],
+        [2187.31, -1489.73, 53.17],
+        [2237.31, -1489.73, 53.17],
+        [2287.31, -1489.73, 53.17],
+    ];
+    let raw_dirs: [[f32; 3]; 4] = [
+        [0.5773503, 0.5773503, 0.5773503],
+        [0.3713907, -0.7427813, 0.5570860],
+        [-0.6246950, 0.4685213, -0.6246950],
+        [0.2672612, 0.5345225, -0.8017837],
+    ];
+    let dirs: [[f32; 3]; 4] = raw_dirs.map(|d| {
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        [d[0] / l, d[1] / l, d[2] / l]
+    });
+    // Lane 0: rejected at 2.37, accepted at 5.12 (front face)
+    // Lane 1: rejected at 2.37, coplanar accepted at 2.37 (front face; visit order at equal t is unspecified)
+    // Lane 2: rejected at 12.73, accepted at 25.41 (back face)
+    // Lane 3: rejected at 0.83, accepted 1 cm behind at 0.84 (back face; tight spacing at >2 km)
+    let t_rej = [2.37f32, 2.37, 12.73, 0.83];
+    let t_acc = [5.12f32, 2.37, 25.41, 0.84];
+    let acc_flip_winding = [false, false, true, true];
+
+    // Build a triangle perpendicular to `dir` centered at `orig + t * dir`.
+    // When `flip_winding` is false, `dot(cross(v1-v0, v2-v0), dir) < 0` (DXR default CW front face).
+    let make_tri = |orig: [f32; 3], dir: [f32; 3], t: f32, r: f32, flip_winding: bool| -> [[f32; 3]; 3] {
+        let c = [orig[0] + t * dir[0], orig[1] + t * dir[1], orig[2] + t * dir[2]];
+        let up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let u = [
+            dir[1] * up[2] - dir[2] * up[1],
+            dir[2] * up[0] - dir[0] * up[2],
+            dir[0] * up[1] - dir[1] * up[0],
+        ];
+        let ul = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        let u = [u[0] / ul * r, u[1] / ul * r, u[2] / ul * r];
+        let v = [
+            dir[1] * u[2] - dir[2] * u[1],
+            dir[2] * u[0] - dir[0] * u[2],
+            dir[0] * u[1] - dir[1] * u[0],
+        ];
+        let p0 = [c[0] - u[0] - v[0], c[1] - u[1] - v[1], c[2] - u[2] - v[2]];
+        let p1 = [c[0] + u[0] - v[0], c[1] + u[1] - v[1], c[2] + u[2] - v[2]];
+        let p2 = [c[0] + v[0], c[1] + v[1], c[2] + v[2]];
+        if flip_winding { [p0, p2, p1] } else { [p0, p1, p2] }
+    };
+
+    // Pure-Rust SW-BVH reference evaluator (Moller-Trumbore, DXR default CW front-face:
+    // `dot(cross(e1, e2), dir) > 0` is back face, `< 0` is front face).
+    let sw_bvh_intersect = |orig: [f32; 3], dir: [f32; 3], tri: [[f32; 3]; 3]| -> Option<(f32, bool)> {
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let cross = |a: [f32; 3], b: [f32; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let e1 = sub(tri[1], tri[0]);
+        let e2 = sub(tri[2], tri[0]);
+        let pvec = cross(dir, e2);
+        let det = dot(e1, pvec);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let inv_det = 1.0 / det;
+        let tvec = sub(orig, tri[0]);
+        let u = dot(tvec, pvec) * inv_det;
+        if !(0.0..=1.0).contains(&u) {
+            return None;
+        }
+        let qvec = cross(tvec, e1);
+        let v = dot(dir, qvec) * inv_det;
+        if v < 0.0 || u + v > 1.0 {
+            return None;
+        }
+        let t = dot(e2, qvec) * inv_det;
+        if t < 0.0 || t > 100.0 {
+            return None;
+        }
+        // DXR default front face is clockwise when looking along `+dir`: in right-handed
+        // coordinates, `dot(cross(v1-v0, v2-v0), dir) < 0` is CW (front face = 0xFE) and
+        // `> 0` is CCW (back face = 0xFF).
+        let front_face = dot(cross(e1, e2), dir) < 0.0;
+        Some((t, front_face))
+    };
+
+    let mut g0 = Vec::new(); // Closer blocker placed only in masked-out Instance 1 (shifted via transform)
+    let mut g1 = Vec::new(); // Rejected AnyHit triangles
+    let mut g2 = Vec::new(); // Accepted triangles
+    for k in 0..4 {
+        g0.extend_from_slice(&make_tri(origins[k], dirs[k], 0.5, 2.0, false));
+        g1.extend_from_slice(&make_tri(origins[k], dirs[k], t_rej[k], 2.0, false));
+        g2.extend_from_slice(&make_tri(origins[k], dirs[k], t_acc[k], 2.0, acc_flip_winding[k]));
+    }
+
+    // Build shader using `emit_ray_loop` (testing the real `fno_spec` lowering path).
+    let mut s = Shader::new(false);
+    s.threads = Some([4, 1, 1]);
+    let entry = s.entry;
+    let anyhit_body = s.m.new_block();
+    let done = s.m.new_block();
+    let uav = s.root_uav_handle(0);
+    let tlas = s.rtas_root_srv_handle(entry, 0);
+    let i32t = s.t.i32;
+    let f32t = s.t.f32;
+    let tid = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+
+    let pick4 = |s: &mut Shader, b: usize, vals: [f32; 4]| -> V {
+        let mut cur = s.m.i32(vals[0].to_bits());
+        for k in 1..4 {
+            let ck = s.m.i32(k as u32);
+            let eq = s.m.cmp(b, pred::EQ, tid, ck);
+            let vk = s.m.i32(vals[k].to_bits());
+            cur = s.m.select(b, eq, vk, cur);
+        }
+        cur
+    };
+    let ox = pick4(&mut s, entry, [origins[0][0], origins[1][0], origins[2][0], origins[3][0]]);
+    let oy = pick4(&mut s, entry, [origins[0][1], origins[1][1], origins[2][1], origins[3][1]]);
+    let oz = pick4(&mut s, entry, [origins[0][2], origins[1][2], origins[2][2], origins[3][2]]);
+    let dx = pick4(&mut s, entry, [dirs[0][0], dirs[1][0], dirs[2][0], dirs[3][0]]);
+    let dy = pick4(&mut s, entry, [dirs[0][1], dirs[1][1], dirs[2][1], dirs[3][1]]);
+    let dz = pick4(&mut s, entry, [dirs[0][2], dirs[1][2], dirs[2][2], dirs[3][2]]);
+    let t_max_i = s.m.i32(100.0f32.to_bits());
+    let init_rej_i = s.m.i32(10000.0f32.to_bits());
+    let zero_i = s.m.i32(0);
+
+    let alloc_flags = ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
+    let rl = RayLoop {
+        rq_group: 0,
+        entry_block: 1,
+        exit_block: 3,
+        exit_pred: 1,
+        skipped_blocks: vec![],
+        template: RayTemplate::Bvh64,
+        kind: RayLoopKind::AnyHit(AnyHitInfo {
+            opacity_block: 1,
+            entry_block: 2,
+            tail_block: 2,
+            body_blocks: vec![2],
+            skipped_tail_insts: vec![],
+            accept_mask: Value(99),
+            accept_invert: false,
+            accept_first_hit: false,
+            inputs: vec![
+                (Value(20), CandidateInput::RayT),
+                (Value(21), CandidateInput::StateVar(0)),
+            ],
+            const_lane_atoms: vec![],
+            state_vars: vec![AnyHitStateVar {
+                reg: crate::ir::Reg::V(10),
+                init: RayInput::Val(Value(5)),
+                next: Value(22),
+            }],
+            cand_meta_loads: vec![],
+        }),
+        tlas_load: (0, 0),
+        tlas_root_load: None,
+        active_ray_mask: None,
+        origin: [RayInput::Val(Value(1)); 3],
+        t_min: None,
+        dir: [RayInput::Val(Value(3)); 3],
+        t_max: RayInput::Val(Value(4)),
+        // Mask 0x01 selects Instance 0 (id=17) and MUST ignore Instance 1 (mask=0x02, id=99).
+        instance_mask: RayInput::Const(0x01),
+        ray_flags: RayInput::Const(ray_flag::SKIP_PROCEDURAL_PRIMITIVES | ray_flag::FORCE_NON_OPAQUE),
+        outputs: vec![
+            RayOutputBinding { value: Value(10), output: RayOutput::CommittedStatusTriNode, fallback: Some(Value(0)) },
+            RayOutputBinding { value: Value(11), output: RayOutput::CommittedRayT, fallback: Some(Value(4)) },
+            RayOutputBinding { value: Value(12), output: RayOutput::CommittedGeometryIndex, fallback: None },
+            RayOutputBinding { value: Value(13), output: RayOutput::AnyHitState(0), fallback: None },
+            RayOutputBinding { value: Value(14), output: RayOutput::CommittedFrontFace, fallback: Some(Value(0)) },
+            RayOutputBinding { value: Value(15), output: RayOutput::CommittedInstanceId, fallback: None },
+        ],
+        committed_meta_loads: vec![],
+        direct_normals: vec![],
+    };
+
+    let rq = s.allocate_ray_query(entry, alloc_flags);
+    let mut fallbacks = HashMap::new();
+    fallbacks.insert(Value(0), zero_i);
+    fallbacks.insert(Value(4), t_max_i);
+    let inputs = ResolvedRayInputs {
+        rq,
+        two_pass_early_fields: None,
+        tlas,
+        active_ray: None,
+        origin: [ox, oy, oz],
+        t_min: None,
+        dir: [dx, dy, dz],
+        t_max: t_max_i,
+        instance_mask: None,
+        ray_flags: None,
+        group_const_flags: alloc_flags,
+        fbt_split_mask: 0,
+        fbt_mirror_tlas: false,
+        init_min_front_t: None,
+        anyhit_inits: vec![init_rej_i],
+        anyhit_entry_dxil: Some(anyhit_body),
+        fallbacks,
+    };
+
+    let emitted = emit_ray_loop(&mut s, entry, done, &rl, &inputs);
+    let pending = emitted.pending_anyhit.expect("pending");
+    let spec = pending.spec.as_ref().expect("spec");
+    let state_in_i = emitted.outs.iter().find(|&&(id, _)| id == Value(21)).unwrap().1;
+    let p1_cand_t_i = spec.p1_cand_outs.iter().find(|&&(id, _)| id == Value(20)).unwrap().1;
+    let rej_val = s.m.i32(1 << 8);
+    let true_b = s.m.bool(true);
+
+    // Reject geom 0 (not in active instance) and geom 1 (rejected AnyHit tri), accept geom 2.
+    let (b1, g1_vals) = emit_ray_meta_load(&mut s, spec.p1_bridge_blk, rq, false, RayMetaKind::GeometryIndexShl8, 1, None);
+    let is_rej1 = s.m.cmp(b1, pred::EQ, g1_vals[0], rej_val);
+    let accept1 = s.m.bin(b1, Bin::Xor, is_rej1, true_b);
+    let p1_t_f = s.m.cast(b1, Cast::Bitcast, p1_cand_t_i, f32t);
+    let p1_st_f = s.m.cast(b1, Cast::Bitcast, pending.init_vals[0], f32t);
+    let p1_lt = s.m.cmp(b1, pred::OLT, p1_t_f, p1_st_f);
+    let p1_min_f = s.m.select(b1, p1_lt, p1_t_f, p1_st_f);
+    let p1_min_i = s.m.cast(b1, Cast::Bitcast, p1_min_f, i32t);
+    let p1_next = s.m.select(b1, is_rej1, p1_min_i, pending.init_vals[0]);
+    finish_fno_spec_pass1(&mut s, spec, b1, accept1);
+
+    let (b2, g2_vals) = emit_ray_meta_load(&mut s, anyhit_body, rq, true, RayMetaKind::GeometryIndexShl8, 1, None);
+    let is_rej2 = s.m.cmp(b2, pred::EQ, g2_vals[0], rej_val);
+    let accept2 = s.m.bin(b2, Bin::Xor, is_rej2, true_b);
+    let cand_t_i = emit_cand_input(&mut s, b2, rq, CandidateInput::RayT);
+    let cand_t_f = s.m.cast(b2, Cast::Bitcast, cand_t_i, f32t);
+    let st_f = s.m.cast(b2, Cast::Bitcast, state_in_i, f32t);
+    let lt2 = s.m.cmp(b2, pred::OLT, cand_t_f, st_f);
+    let min2_f = s.m.select(b2, lt2, cand_t_f, st_f);
+    let min2_i = s.m.cast(b2, Cast::Bitcast, min2_f, i32t);
+    let next2 = s.m.select(b2, is_rej2, min2_i, state_in_i);
+    s.m.terminate(b2, Term::CondBr(accept2, pending.do_commit_blk, pending.latch_blk));
+    if let Some((pt_phi, pt_latch, ct)) = spec.p2_t_track {
+        s.m.set_phi(pt_latch, vec![(pt_phi, b2), (ct, pending.do_commit_blk)]);
+    }
+    s.m.set_phi(pending.state_phis[0], vec![(pending.init_vals[0], spec.p2_trace_blk), (next2, pending.latch_blk)]);
+    s.m.set_phi(spec.final_state_phis[0], vec![(pending.init_vals[0], spec.p1_check_blk), (p1_next, b1), (pending.state_phis[0], spec.p2_exit_blk)]);
+
+    let stride = s.m.i32(24);
+    let base = s.m.bin(done, Bin::Mul, tid, stride);
+    for (k, &val_id) in [Value(10), Value(11), Value(12), Value(13), Value(14), Value(15)].iter().enumerate() {
+        let v = emitted.outs.iter().find(|&&(id, _)| id == val_id).unwrap().1;
+        let off = byte_offset(&mut s, done, base, k as u32);
+        store_i32(&mut s, done, uav, off, v);
+    }
+    s.m.terminate(done, Term::Ret);
+    let dxil = s.finish();
+    validate_dxil("gpu_rayquery_swbvh_vs_native_dxr_world_space_differential", &dxil);
+
+    // Instance 0 (mask=0x01, id=17) has identity transform; geom 0 is far away only in Instance 0?
+    // Even cleaner: shift Instance 1 (mask=0x02, id=99) by 0 so it sits at t=0.5 if mask were broken,
+    // and keep geom 0 at t=0.5 only when traced via Instance 1 by translating Instance 0 by (0,0,0)
+    // and putting geom 0 far away in BLAS while Instance 1 translates geom 0 onto the rays!
+    let far_g0: Vec<[f32; 3]> = g0.iter().map(|p| [p[0] + 5000.0, p[1], p[2]]).collect();
+    let geoms = [
+        TriangleGeom { vertices: &far_g0, flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE },
+        TriangleGeom { vertices: &g1, flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE },
+        TriangleGeom { vertices: &g2, flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE },
+    ];
+    let insts = [
+        InstanceSpec {
+            transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            instance_id: 17,
+            instance_mask: 0x01,
+            contrib: 0,
+            flags: 0,
+        },
+        InstanceSpec {
+            // Translates `far_g0` back to `t=0.5` along every lane's ray; MUST be masked out!
+            transform: [1.0, 0.0, 0.0, -5000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            instance_id: 99,
+            instance_mask: 0x02,
+            contrib: 0,
+            flags: 0,
+        },
+    ];
+    let out = run_rayquery_gpu_instances(&host, &dxil, false, &geoms, &insts, 24).unwrap();
+
+    for k in 0..4 {
+        // Compute pure-Rust SW-BVH ground truth on Instance 0 (`mask & 0x01 != 0`).
+        let mut ref_rej_min = 10000.0f32;
+        let mut ref_best: Option<(f32, u32, bool)> = None;
+        for (geom_idx, verts) in [(1u32, &g1), (2u32, &g2)] {
+            for tri in verts.chunks_exact(3) {
+                if let Some((t, ff)) = sw_bvh_intersect(origins[k], dirs[k], [tri[0], tri[1], tri[2]]) {
+                    if geom_idx == 1 {
+                        if t < ref_rej_min {
+                            ref_rej_min = t;
+                        }
+                    } else if ref_best.is_none_or(|(bt, _, _)| t < bt) {
+                        ref_best = Some((t, geom_idx, ff));
+                    }
+                }
+            }
+        }
+        let (ref_t, ref_geom, ref_ff) = ref_best.expect("SW-BVH must hit accepted triangle");
+        let l = &out[k * 6..(k + 1) * 6];
+        let gpu_hit = l[0];
+        let gpu_t = f32::from_bits(l[1]);
+        let gpu_geom = l[2];
+        let gpu_rej_min = f32::from_bits(l[3]);
+        let gpu_ff_code = l[4];
+        let gpu_inst_id = l[5];
+
+        assert_eq!(gpu_hit, 1, "lane {k}: expected hit");
+        assert_eq!(gpu_geom, ref_geom, "lane {k}: geom mismatch vs SW-BVH");
+        assert_eq!(gpu_inst_id, 17, "lane {k}: instance_mask failed (hit masked-out blocker)");
+        assert!(
+            (gpu_t - ref_t).abs() < 1e-3,
+            "lane {k}: committed t mismatch vs SW-BVH (gpu={gpu_t}, ref={ref_t})"
+        );
+        if (t_rej[k] - t_acc[k]).abs() < 1e-4 {
+            // Coplanar accepted/rejected hit: hardware may visit accepted first and cull equal-t rejected.
+            assert!(
+                (gpu_rej_min - ref_rej_min).abs() < 1e-3 || (gpu_rej_min - 10000.0).abs() < 1e-3,
+                "lane {k}: coplanar rej_min_t unexpected (gpu={gpu_rej_min}, ref={ref_rej_min})"
+            );
+        } else {
+            assert!(
+                (gpu_rej_min - ref_rej_min).abs() < 1e-3,
+                "lane {k}: AnyHit state_var min_rejected_t mismatch vs SW-BVH (gpu={gpu_rej_min}, ref={ref_rej_min})"
+            );
+        }
+        let want_ff_code = if ref_ff { 0xFEu32 } else { 0xFFu32 };
+        assert_eq!(
+            gpu_ff_code, want_ff_code,
+            "lane {k}: CommittedFrontFace code mismatch vs SW-BVH (gpu=0x{gpu_ff_code:x}, want=0x{want_ff_code:x})"
+        );
+    }
+}

@@ -552,6 +552,21 @@ pub(crate) fn make_way() -> bool {
     URGENT.load(Relaxed)
 }
 
+/// Maximum consecutive drain passes per `kick()` when `heap_textures` leaves
+/// due slots unserved and makes forward progress without `make_way()`.
+const MAX_DRAIN_PASSES: usize = 8;
+
+#[inline]
+fn should_continue_drain(
+    served: bool,
+    progressed: bool,
+    urgent_waiting: bool,
+    passes: usize,
+    max_passes: usize,
+) -> bool {
+    !served && progressed && !urgent_waiting && passes < max_passes
+}
+
 fn worker() {
     let Some(job) = JOB.get() else {
         return;
@@ -566,16 +581,37 @@ fn worker() {
                 }
             }
         };
-        let started = std::time::Instant::now();
-        {
-            let _pass = lock(&PASS);
-            let heap = heap.heap();
-            if let Some(host) = heap.host() {
-                let mut batch = Batch::new(heap);
-                let _ = crate::draw::State::heap_textures(crate::draw::Into::Ahead(&mut batch), heap, host, None);
+        let mut passes = 0usize;
+        loop {
+            let started = std::time::Instant::now();
+            let (served, progressed) = {
+                let _pass = lock(&PASS);
+                let h = heap.heap();
+                if let Some(host) = h.host() {
+                    let before = crate::draw::heap_texture_progress();
+                    let mut batch = Batch::new(h);
+                    let served = crate::draw::State::heap_textures(
+                        crate::draw::Into::Ahead(&mut batch),
+                        h,
+                        host,
+                        None,
+                    );
+                    drop(batch);
+                    (served, crate::draw::heap_texture_progress() != before)
+                } else {
+                    (true, false)
+                }
+            };
+            STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            passes += 1;
+            if !should_continue_drain(served, progressed, make_way(), passes, MAX_DRAIN_PASSES) {
+                break;
             }
+            if lock(&job.heap).is_some() {
+                break;
+            }
+            std::thread::yield_now();
         }
-        STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         // Whoever wants the pass now has it first.
         while make_way() {
             std::thread::yield_now();
@@ -660,5 +696,14 @@ mod tests {
         });
         assert_eq!(ran.load(Relaxed), 0);
         assert_eq!(left, 16);
+    }
+
+    #[test]
+    fn drain_loop_continues_only_when_unserved_with_progress_and_not_urgent() {
+        assert!(should_continue_drain(false, true, false, 1, MAX_DRAIN_PASSES));
+        assert!(!should_continue_drain(true, true, false, 1, MAX_DRAIN_PASSES));
+        assert!(!should_continue_drain(false, false, false, 1, MAX_DRAIN_PASSES));
+        assert!(!should_continue_drain(false, true, true, 1, MAX_DRAIN_PASSES));
+        assert!(!should_continue_drain(false, true, false, MAX_DRAIN_PASSES, MAX_DRAIN_PASSES));
     }
 }

@@ -1518,8 +1518,8 @@ fn own_bits_on() -> bool {
 }
 
 /// Whether `FrontBackTrack` uses 2 pure HW `FORCE_OPAQUE` passes against the HostHeap
-/// twin-slot cull-enabled Mirror TLAS (`VICTORY_NATIVE_RT_MIRROR_TLAS=0` disables and falls
-/// back to 3-pass `fbt_mask_split`; on by default when `raw_views() != 0`, `ARCH-13`).
+/// twin-slot cull-enabled Mirror TLAS (`VICTORY_NATIVE_RT_MIRROR_TLAS=1` enables;
+/// default OFF so `FrontBackTrack` uses exact single-pass primary-TLAS traversal).
 /// Part of the translation: [`host_settings`] keys on it.
 pub(super) fn native_rt_mirror_tlas_on() -> bool {
     #[cfg(test)]
@@ -1528,7 +1528,7 @@ pub(super) fn native_rt_mirror_tlas_on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_NATIVE_RT_MIRROR_TLAS").is_none_or(|v| v != "0")
+        std::env::var_os("VICTORY_NATIVE_RT_MIRROR_TLAS").is_some_and(|v| v == "1")
     })
 }
 
@@ -4005,9 +4005,22 @@ impl<'a> Lower<'a> {
 
     fn load_input(&mut self, id: usize, col: u8) -> Val {
         if self.s.inputs[id].half {
-            // shortcut: 16-bit vertex inputs (the fetch routine's) are not
-            // unpacked; pixel inputs are (`interp`).
-            return Val::Missing("a 16-bit input");
+            // 16-bit vertex inputs are declared 32-bit in DXIL (`signature()`).
+            // Convert to the console's low-16-bit VGPR representation.
+            let Val::I32(v) = self.load_any_input(id, col) else {
+                unreachable!();
+            };
+            let entry = self.s.entry;
+            let comp = self.s.inputs[id].comp;
+            let h = if comp == 9 {
+                let f = self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32);
+                self.s
+                    .op(entry, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f])
+            } else {
+                let mask = self.s.m.i32(0xFFFF);
+                self.s.m.bin(entry, Bin::And, v, mask)
+            };
+            return Val::I32(h);
         }
         self.load_any_input(id, col)
     }
@@ -6626,10 +6639,49 @@ impl<'a> Lower<'a> {
                 self.pending_masks.push((v, b, i));
                 Ok(v)
             }
-            // shortcut: "some lane of the quad is set" is taken as true: the
-            // lanes it adds only feed derivatives, and exports keep their own
-            // masks. Wrong if such a section had a side effect.
-            Atom::Quad(_) => Ok(self.s.m.bool(true)),
+            Atom::Quad(lo) => {
+                // In pixel shaders, compute the exact 2x2 quad-active mask via
+                // quadOp (ReadAcrossX + ReadAcrossY) so side effects inside a
+                // divergent `s_wqm` section never execute for inactive quads.
+                if self.s.pixel
+                    && let Some(&src) = self.x.st.quad_src.get(&lo)
+                {
+                    match src {
+                        Bool::TRUE => return Ok(self.s.m.bool(true)),
+                        Bool::FALSE => return Ok(self.s.m.bool(false)),
+                        _ => {
+                            if let Ok(bit) = self.boolean(src, at) {
+                                let i32t = self.s.t.i32;
+                                let x = self.s.m.cast(at, Cast::ZExt, bit, i32t);
+                                self.s.flags |= flags::WAVE_OPS;
+                                let dx = self.s.m.i8(0);
+                                let dy = self.s.m.i8(1);
+                                let qx = self.s.op(
+                                    at,
+                                    "quadOp.i32",
+                                    Attr::NoUnwind,
+                                    i32t,
+                                    123,
+                                    &[x, dx],
+                                );
+                                let ox = self.s.m.bin(at, Bin::Or, x, qx);
+                                let qy = self.s.op(
+                                    at,
+                                    "quadOp.i32",
+                                    Attr::NoUnwind,
+                                    i32t,
+                                    123,
+                                    &[ox, dy],
+                                );
+                                let oxy = self.s.m.bin(at, Bin::Or, ox, qy);
+                                let z = self.s.m.i32(0);
+                                return Ok(self.s.m.cmp(at, pred::NE, oxy, z));
+                            }
+                        }
+                    }
+                }
+                Ok(self.s.m.bool(true))
+            }
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
             Atom::Opaque(v) if self.console_lanes => {
@@ -15089,10 +15141,14 @@ impl<'a> Lower<'a> {
             }
             if op == 81 {
                 // The clamped then the unclamped level of detail.
+                // DXIL requires coordinates beyond the texture's spatial
+                // dimension (e.g. the array slice of Texture2DArray) to be undef.
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
                 let f32t = self.s.t.f32;
+                let c1 = if spatial > 1 { cs[1] } else { fu };
+                let c2 = if spatial > 2 { cs[2] } else { fu };
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
                     let lod = self.s.op(
@@ -15101,7 +15157,7 @@ impl<'a> Lower<'a> {
                         Attr::ReadOnly,
                         f32t,
                         81,
-                        &[h, sh, cs[0], cs[1], cs[2], clamped],
+                        &[h, sh, cs[0], c1, c2, clamped],
                     );
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);

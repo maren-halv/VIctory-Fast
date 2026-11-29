@@ -113,10 +113,20 @@ pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mu
 /// `IUnknown`, which every COM object answers for.
 pub(crate) const IUNKNOWN: Iid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 
-/// Whether `iid` is one of `known`, or `IUnknown`.
+/// The console's own root interface (`IGraphicsUnknown`), which every graphics
+/// object answers for as it does for `IUnknown`.
+pub(crate) const GRAPHICS_UNKNOWN: Iid = guid(
+    0xaceeea63,
+    0xe0a9,
+    0x4a1c,
+    [0xbb, 0xec, 0x71, 0xb2, 0xf4, 0x85, 0xf7, 0x58],
+);
+
+/// Whether `iid` is one of `known`, or a root interface.
 pub(crate) fn is(iid: *const Iid, known: &[Iid]) -> bool {
     // SAFETY: the title passes an interface id (null is tolerated).
-    unsafe { iid.as_ref() }.is_some_and(|i| *i == IUNKNOWN || known.contains(i))
+    unsafe { iid.as_ref() }
+        .is_some_and(|i| *i == IUNKNOWN || *i == GRAPHICS_UNKNOWN || known.contains(i))
 }
 
 /// Hands a new object to the title as one of `known`, or drops it. `T`
@@ -310,6 +320,25 @@ extern "system" fn missing<const KIND: usize, const SLOT: usize>() -> HRESULT {
         );
     }
     E_NOTIMPL
+}
+
+/// As [`missing`] for a slot whose method returns a value (a count, flags, a
+/// handle, an address) and not an `HRESULT`: zero, where `E_NOTIMPL` would
+/// read as a large count or as "yes".
+pub(crate) extern "system" fn missing_value<const KIND: usize, const SLOT: usize>() -> u64 {
+    missing::<KIND, SLOT>();
+    0
+}
+
+/// As [`missing`] for a slot whose method returns a structure through a
+/// hidden first argument: the caller takes the returned pointer as the
+/// structure's address, so `E_NOTIMPL` there is an access violation.
+#[allow(dead_code)]
+pub(crate) extern "system" fn missing_struct<const KIND: usize, const SLOT: usize>(
+    out: *mut u8,
+) -> *mut u8 {
+    missing::<KIND, SLOT>();
+    out
 }
 
 /// The return address of whoever called our caller, as `+offset` into its

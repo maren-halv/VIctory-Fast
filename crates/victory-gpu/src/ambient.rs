@@ -324,7 +324,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), DescriptorTable(UAV(u0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u1, flags=DATA_VOLATILE), UAV(u2, flags=DATA_VOLATILE)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)

@@ -30,6 +30,10 @@ pub struct Bool(u32);
 impl Bool {
     pub const FALSE: Bool = Bool(0);
     pub const TRUE: Bool = Bool(1);
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
 }
 
 /// What a variable of [`Bools`] stands for.
@@ -443,6 +447,9 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// For each [`Atom::Quad`] value written by `s_wqm`, the source lane mask
+    /// before quad expansion ("true iff any lane in the 2x2 quad has this").
+    pub quad_src: HashMap<Value, Bool>,
 }
 
 impl Structured {
@@ -537,6 +544,8 @@ struct Lanes<'a> {
     scc_every: HashSet<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
+    /// See [`Structured::quad_src`].
+    quad_src: HashMap<Value, Bool>,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each
@@ -617,6 +626,7 @@ impl<'a> Lanes<'a> {
             wide: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
+            quad_src: HashMap::new(),
         })
     }
 
@@ -628,6 +638,7 @@ impl<'a> Lanes<'a> {
         self.scc_lane.clear();
         self.scc_every.clear();
         self.wave_any.fill(None);
+        self.quad_src.clear();
         self.joins.clear();
         self.phi_joins.clear();
         self.phi_join_ids.clear();
@@ -867,6 +878,7 @@ impl<'a> Lanes<'a> {
                 .filter(|(scc, _)| !self.scc_every.contains(scc))
                 .map(|(&scc, &m)| (scc, m))
                 .collect(),
+            quad_src: self.quad_src,
             phi_masks,
             bools: self.b,
             exits,
@@ -1164,6 +1176,7 @@ impl<'a> Lanes<'a> {
                 let a = arg(0, self)?;
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);
+                self.quad_src.insert(lo, a);
                 let q = self.b.atom(Atom::Quad(lo), born);
                 let r = self.b.or(a, q);
                 (r, Some(r))

@@ -366,11 +366,20 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
     let mut out = Vec::new();
     for site in sites {
         let done = (|| {
-            if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size) || site.store + site.len > site.bytes.len() {
+            if base == 0
+                || site.len < 5
+                || site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size)
+                || site.store.checked_add(site.len).is_none_or(|end| end > site.bytes.len())
+            {
                 return Hooked::Failed("outside the image");
             }
-            let window = base + site.window;
-            // SAFETY: inside the mapped image (checked above).
+            let Some(window) = base.checked_add(site.window) else {
+                return Hooked::Failed("outside the image");
+            };
+            if !crate::console_insn::is_readable(window, site.bytes.len()) {
+                return Hooked::Failed("not readable in memory");
+            }
+            // SAFETY: inside the mapped, readable image (checked above).
             let there = unsafe { std::slice::from_raw_parts(window as *const u8, site.bytes.len()) };
             if there != site.bytes {
                 return Hooked::Differs;
@@ -396,6 +405,7 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             // which nothing runs either.
             unsafe {
                 std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
+                FlushInstructionCache(GetCurrentProcess(), to as *const _, body.len());
                 if VirtualProtect(at as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
                     return Hooked::Failed("Windows would not make it writable");
                 }
@@ -407,7 +417,7 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             *used += body.len().next_multiple_of(16);
             Hooked::Done
         })();
-        let offset = format_args!("{:#x}", site.window + site.store);
+        let offset = format_args!("{:#x}", site.window.saturating_add(site.store));
         match done {
             Hooked::Done => tracing::info!(site = %offset, "renderer port 2: the title's descriptor record store at title+site patched to tell the layer its slot (VICTORY_PORT_DESCRIPTORS)"),
             Hooked::Differs => tracing::warn!(site = %offset, "renderer port 2: not patched, the title's bytes there are not the ones expected (another build?)"),
@@ -552,6 +562,12 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(place.add(0x100), bytes.len()), &bytes[..]);
             let outside = [Site { window: 0xfff0, ..SITES[0] }];
             assert!(matches!(apply(place as usize, 0x10000, 0, &outside)[..], [Hooked::Failed(_)]));
+            // Null base, short (<5-byte) store, and store+len overflow fail cleanly without patching.
+            assert!(matches!(apply(0, 0x10000, 0, &mine)[..], [Hooked::Failed(_)]));
+            let short_store = [Site { window: 0x100, len: 4, ..SITES[0] }];
+            assert!(matches!(apply(place as usize, 0x10000, 0, &short_store)[..], [Hooked::Failed(_)]));
+            let overflow_store = [Site { window: 0x100, store: usize::MAX, len: 5, ..SITES[0] }];
+            assert!(matches!(apply(place as usize, 0x10000, 0, &overflow_store)[..], [Hooked::Failed(_)]));
         }
     }
 

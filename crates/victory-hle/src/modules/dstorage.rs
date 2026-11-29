@@ -231,15 +231,15 @@ extern "system" fn create_queue(
 }
 
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
-/// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
-/// starve the remaining cores.
+/// enough staging headroom (default 96 MiB) so multi-MB RPF chunks don't
+/// starve the remaining cores while keeping staging RAM tight.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let floor = *FLOOR_MB.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_STAGING_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or(96)
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -624,15 +624,87 @@ enum DecodePayload {
     Memory,
 }
 
+#[derive(Default, Clone, Copy)]
+struct StageTiming {
+    io_us: u64,
+    decode_push_wait_us: u64,
+    decode_queue_wait_us: u64,
+    page_list_us: u64,
+    inflate_or_decode_us: u64,
+    dest_write_us: u64,
+    gpu_notify_us: u64,
+    finish_lock_us: u64,
+    read_retries: u32,
+    page_retries: u32,
+    list_changes: u32,
+}
+
 struct DecodeItem {
     job: Job,
     payload: DecodePayload,
     started: std::time::Instant,
+    pushed_at: std::time::Instant,
+    timing: StageTiming,
     traced: Option<Traced>,
 }
 
+/// Requests up to this destination size use the fast decode lane so tiny
+/// texture/LOD streams never wait behind multi-megabyte archive inflates.
+const DECODE_FAST_MAX_BYTES: u32 = 128 << 10;
+/// Maximum consecutive fast-lane pops while the bulk lane has pending work.
+const DECODE_FAST_BURST_MAX: u32 = 4;
+
+struct DecodeQueues {
+    fast: VecDeque<DecodeItem>,
+    bulk: VecDeque<DecodeItem>,
+    fast_streak: u32,
+    space_waiters: usize,
+}
+
+impl DecodeQueues {
+    fn with_capacity(max_items: usize) -> Self {
+        Self {
+            fast: VecDeque::with_capacity(max_items),
+            bulk: VecDeque::with_capacity(max_items),
+            fast_streak: 0,
+            space_waiters: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.fast.len() + self.bulk.len()
+    }
+
+    fn push(&mut self, item: DecodeItem) {
+        if item.job.request.destination_size <= DECODE_FAST_MAX_BYTES {
+            self.fast.push_back(item);
+        } else {
+            self.bulk.push_back(item);
+        }
+    }
+
+    fn pop(&mut self) -> Option<DecodeItem> {
+        let take_bulk = !self.bulk.is_empty()
+            && (self.fast.is_empty() || self.fast_streak >= DECODE_FAST_BURST_MAX);
+        if take_bulk {
+            self.fast_streak = 0;
+            self.bulk.pop_front()
+        } else if let Some(item) = self.fast.pop_front() {
+            if !self.bulk.is_empty() {
+                self.fast_streak += 1;
+            } else {
+                self.fast_streak = 0;
+            }
+            Some(item)
+        } else {
+            self.fast_streak = 0;
+            self.bulk.pop_front()
+        }
+    }
+}
+
 struct DecodeQueue {
-    items: Mutex<VecDeque<DecodeItem>>,
+    items: Mutex<DecodeQueues>,
     max_items: usize,
     work: Condvar,
     space: Condvar,
@@ -640,20 +712,30 @@ struct DecodeQueue {
 
 impl DecodeQueue {
     fn new(max_items: usize) -> DecodeQueue {
+        let max_items = max_items.max(4);
         DecodeQueue {
-            items: Mutex::new(VecDeque::with_capacity(max_items)),
-            max_items: max_items.max(4),
+            items: Mutex::new(DecodeQueues::with_capacity(max_items)),
+            max_items,
             work: Condvar::new(),
             space: Condvar::new(),
         }
     }
 
-    fn push(&self, item: DecodeItem) {
+    fn push(&self, mut item: DecodeItem) {
+        let wait_start = std::time::Instant::now();
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         while items.len() >= self.max_items {
+            items.space_waiters += 1;
             items = self.space.wait(items).unwrap_or_else(|e| e.into_inner());
+            items.space_waiters -= 1;
         }
-        items.push_back(item);
+        let now = std::time::Instant::now();
+        item.timing.decode_push_wait_us = item
+            .timing
+            .decode_push_wait_us
+            .saturating_add(now.saturating_duration_since(wait_start).as_micros() as u64);
+        item.pushed_at = now;
+        items.push(item);
         drop(items);
         self.work.notify_one();
     }
@@ -661,11 +743,11 @@ impl DecodeQueue {
     fn pop(&self) -> DecodeItem {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(item) = items.pop_front() {
-                let notify_space = items.len() + 1 >= self.max_items;
+            if let Some(item) = items.pop() {
+                let wake_space = items.space_waiters > 0;
                 drop(items);
-                if notify_space {
-                    self.space.notify_one();
+                if wake_space {
+                    self.space.notify_all();
                 }
                 return item;
             }
@@ -987,15 +1069,15 @@ pub(crate) mod stream_log {
     }
 }
 
-fn lower_worker_priority() {
+fn set_worker_priority() {
     #[cfg(windows)]
     // SAFETY: plain priority adjustment on our own worker thread so streaming
-    // decompression does not preempt title or submission threads.
+    // I/O and decompression are not starved behind normal-priority title threads.
     unsafe {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
         };
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     }
 }
 
@@ -1004,6 +1086,7 @@ fn finish_job(
     job: &Job,
     result: Result<(), HRESULT>,
     started: std::time::Instant,
+    mut timing: StageTiming,
     traced: Option<Traced>,
 ) {
     walls_request(&job.request, &result, started);
@@ -1011,7 +1094,11 @@ fn finish_job(
     if let Some(traced) = traced {
         traced.end(job, &result);
     }
+    let lock_start = std::time::Instant::now();
     let mut lanes = scheduler.lock();
+    timing.finish_lock_us = timing
+        .finish_lock_us
+        .saturating_add(lock_start.elapsed().as_micros() as u64);
     lanes.finish(job, result);
     lanes.count(job, started);
     if std::mem::take(&mut lanes.starved) && lanes.idle_workers > 0 {
@@ -1020,13 +1107,49 @@ fn finish_job(
     if lanes.finished_waiters > 0 {
         scheduler.finished.notify_all();
     }
+    drop(lanes);
+    let total_ms = started.elapsed().as_millis() as u64;
+    if total_ms >= 250 {
+        let file = if job.request.options & MEMORY_SOURCE != 0 {
+            "memory".to_string()
+        } else {
+            let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
+            let source = job.request.source as usize;
+            files
+                .iter()
+                .find(|f| f.0 == source)
+                .map_or_else(|| format!("{source:#x}"), |f| f.1.clone())
+        };
+        tracing::warn!(
+            total_ms,
+            io_ms = format_args!("{:.1}", timing.io_us as f64 / 1000.0),
+            decode_push_wait_ms = format_args!("{:.1}", timing.decode_push_wait_us as f64 / 1000.0),
+            decode_queue_wait_ms = format_args!("{:.1}", timing.decode_queue_wait_us as f64 / 1000.0),
+            page_list_ms = format_args!("{:.1}", timing.page_list_us as f64 / 1000.0),
+            inflate_or_decode_ms = format_args!("{:.1}", timing.inflate_or_decode_us as f64 / 1000.0),
+            dest_write_ms = format_args!("{:.1}", timing.dest_write_us as f64 / 1000.0),
+            gpu_notify_ms = format_args!("{:.1}", timing.gpu_notify_us as f64 / 1000.0),
+            finish_lock_ms = format_args!("{:.1}", timing.finish_lock_us as f64 / 1000.0),
+            file,
+            offset = job.request.offset,
+            src_size = job.request.source_size,
+            dst_size = job.request.destination_size,
+            options = format_args!("{:#x}", job.request.options),
+            retries = timing.read_retries + timing.page_retries,
+            read_retries = timing.read_retries,
+            page_retries = timing.page_retries,
+            list_changes = timing.list_changes,
+            ok = result.is_ok(),
+            "dstorage: slow request breakdown"
+        );
+    }
 }
 
 /// Stage-1 I/O worker: pulls requests in priority order, reads compressed file
 /// payloads from NVMe and hands them to [`work_decode`], while running raw
 /// uncompressed reads directly into their destinations.
 fn work_io(scheduler: &'static Scheduler) {
-    lower_worker_priority();
+    set_worker_priority();
     loop {
         let job = {
             let mut lanes = scheduler.lock();
@@ -1040,6 +1163,7 @@ fn work_io(scheduler: &'static Scheduler) {
             }
         };
         let started = std::time::Instant::now();
+        let mut timing = StageTiming::default();
         let traced = Traced::start(&job);
         let options = job.request.options;
         let valid_args = options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) == 0
@@ -1047,9 +1171,9 @@ fn work_io(scheduler: &'static Scheduler) {
             && !job.request.destination.is_null();
         if !valid_args || options & (ZLIB | BCPACK) == 0 {
             let reading = victory_gpu::timeline::span("streaming: a request");
-            let result = execute(&job.request);
+            let result = execute_timed(&job.request, &mut timing);
             reading.end();
-            finish_job(scheduler, &job, result, started, traced);
+            finish_job(scheduler, &job, result, started, timing, traced);
             continue;
         }
         if options & MEMORY_SOURCE != 0 {
@@ -1057,6 +1181,8 @@ fn work_io(scheduler: &'static Scheduler) {
                 job,
                 payload: DecodePayload::Memory,
                 started,
+                pushed_at: started,
+                timing,
                 traced,
             });
             continue;
@@ -1064,7 +1190,7 @@ fn work_io(scheduler: &'static Scheduler) {
         let len = job.request.source_size as usize;
         let mut buf = scheduler.io_bufs.take(len);
         let read_span = victory_gpu::timeline::span("streaming: nvme read");
-        let read_res = read_into(&job.request, &mut buf[..len]);
+        let read_res = read_into_timed(&job.request, &mut buf[..len], &mut timing);
         read_span.end();
         match read_res {
             Ok(()) => {
@@ -1072,13 +1198,15 @@ fn work_io(scheduler: &'static Scheduler) {
                     job,
                     payload: DecodePayload::Prefetched { buf, len },
                     started,
+                    pushed_at: started,
+                    timing,
                     traced,
                 });
             }
             Err(hr) => {
                 scheduler.io_bufs.give(buf);
                 let hr = log_request_failure(&job.request, hr, "reading the source");
-                finish_job(scheduler, &job, Err(hr), started, traced);
+                finish_job(scheduler, &job, Err(hr), started, timing, traced);
             }
         }
     }
@@ -1088,31 +1216,36 @@ fn work_io(scheduler: &'static Scheduler) {
 /// and writes destinations, retiring status entries in exact queue order via
 /// [`Lane::flush`].
 fn work_decode(scheduler: &'static Scheduler) {
-    lower_worker_priority();
+    set_worker_priority();
     loop {
         let DecodeItem {
             job,
             payload,
             started,
+            pushed_at,
+            mut timing,
             traced,
         } = scheduler.decode.pop();
+        timing.decode_queue_wait_us = timing
+            .decode_queue_wait_us
+            .saturating_add(pushed_at.elapsed().as_micros() as u64);
         let span = victory_gpu::timeline::span("streaming: decompress");
         let result = match payload {
             DecodePayload::Prefetched { buf, len } => {
-                let res = execute_prefetched(&job.request, &buf[..len]);
+                let res = execute_prefetched_timed(&job.request, &buf[..len], &mut timing);
                 scheduler.io_bufs.give(buf);
                 res
             }
-            DecodePayload::Memory => execute(&job.request),
+            DecodePayload::Memory => execute_timed(&job.request, &mut timing),
         };
         span.end();
-        finish_job(scheduler, &job, result, started, traced);
+        finish_job(scheduler, &job, result, started, timing, traced);
     }
 }
 
 /// Legacy unified worker (used when `VICTORY_DSTORAGE_IO_WORKERS=0`).
 fn work(scheduler: &'static Scheduler) {
-    lower_worker_priority();
+    set_worker_priority();
     loop {
         let job = {
             let mut lanes = scheduler.lock();
@@ -1126,11 +1259,12 @@ fn work(scheduler: &'static Scheduler) {
             }
         };
         let started = std::time::Instant::now();
+        let mut timing = StageTiming::default();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute_timed(&job.request, &mut timing);
         reading.end();
-        finish_job(scheduler, &job, result, started, traced);
+        finish_job(scheduler, &job, result, started, timing, traced);
     }
 }
 
@@ -1830,9 +1964,15 @@ fn log_request_failure(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
+#[cfg(test)]
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    let mut timing = StageTiming::default();
+    execute_timed(request, &mut timing)
+}
+
+fn execute_timed(request: &Request, timing: &mut StageTiming) -> Result<(), HRESULT> {
     SCRATCH.with_borrow_mut(|scratch| {
-        let result = execute_with_scratch(request, scratch, None);
+        let result = execute_with_scratch(request, scratch, None, timing);
         scratch.trim();
         result
     })
@@ -1840,9 +1980,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 
 /// Decompresses and writes one request whose compressed source was prefetched
 /// by a Stage-1 I/O worker.
-fn execute_prefetched(request: &Request, prefetched: &[u8]) -> Result<(), HRESULT> {
+fn execute_prefetched_timed(
+    request: &Request,
+    prefetched: &[u8],
+    timing: &mut StageTiming,
+) -> Result<(), HRESULT> {
     SCRATCH.with_borrow_mut(|scratch| {
-        let result = execute_with_scratch(request, scratch, Some(prefetched));
+        let result = execute_with_scratch(request, scratch, Some(prefetched), timing);
         scratch.trim();
         result
     })
@@ -1852,6 +1996,7 @@ fn execute_with_scratch(
     request: &Request,
     scratch: &mut WorkerScratch,
     prefetched: Option<&[u8]>,
+    timing: &mut StageTiming,
 ) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| log_request_failure(request, hr, why);
@@ -1873,20 +2018,25 @@ fn execute_with_scratch(
             size,
             &mut scratch.pages,
             &mut scratch.bounce,
-            |out| read_into(request, out).map(|()| size),
+            timing,
+            |out, timing| read_into_timed(request, out, timing).map(|()| size),
         )
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = match prefetched {
         Some(bytes) => bytes,
-        None => read_source(request, &mut scratch.source)
+        None => read_source_timed(request, &mut scratch.source, timing)
             .map_err(|hr| fail(hr, "reading the source"))?,
     };
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let packed = pooled_slice(&mut scratch.intermediate, request.intermediate_size as usize);
+        let t = std::time::Instant::now();
         let n = inflate(source, packed).map_err(|hr| fail(hr, "zlib"))?;
+        timing.inflate_or_decode_us = timing
+            .inflate_or_decode_us
+            .saturating_add(t.elapsed().as_micros() as u64);
         &packed[..n]
     } else {
         source
@@ -1896,19 +2046,32 @@ fn execute_with_scratch(
         size,
         &mut scratch.pages,
         &mut scratch.bounce,
-        |out| match tables {
-            Some(tables) => {
-                #[cfg(all(windows, not(test)))]
-                if victory_gpu::gpu_bcpack_enabled()
-                    && victory_gpu::gpu_bcpack_decode(bc, source, out).is_ok()
-                {
-                    return Ok(out.len());
+        timing,
+        |out, timing| {
+            let t = std::time::Instant::now();
+            let res = match tables {
+                Some(tables) => {
+                    #[cfg(all(windows, not(test)))]
+                    if victory_gpu::gpu_bcpack_enabled()
+                        && victory_gpu::gpu_bcpack_decode(bc, source, out).is_ok()
+                    {
+                        Ok(out.len())
+                    } else {
+                        bcpack::decode_with_scratch(bc, source, out, tables, &mut scratch.bcpack)
+                            .map(|()| out.len())
+                            .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                    }
+                    #[cfg(not(all(windows, not(test))))]
+                    bcpack::decode_with_scratch(bc, source, out, tables, &mut scratch.bcpack)
+                        .map(|()| out.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string()))
                 }
-                bcpack::decode_with_scratch(bc, source, out, tables, &mut scratch.bcpack)
-                    .map(|()| out.len())
-                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))
-            }
-            None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            };
+            timing.inflate_or_decode_us = timing
+                .inflate_or_decode_us
+                .saturating_add(t.elapsed().as_micros() as u64);
+            res
         },
     )?;
     tracing::trace!(
@@ -2009,14 +2172,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file into `buf`.
-fn read_source<'a>(request: &Request, buf: &'a mut Vec<u8>) -> Result<&'a [u8], HRESULT> {
+fn read_source_timed<'a>(
+    request: &Request,
+    buf: &'a mut Vec<u8>,
+    timing: &mut StageTiming,
+) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
     let bytes = pooled_slice(buf, size);
-    read_into(request, bytes)?;
+    read_into_timed(request, bytes, timing)?;
     Ok(bytes)
 }
 
@@ -2027,10 +2194,18 @@ static READING: AtomicU64 = AtomicU64::new(0);
 const READ_RETRIES: u32 = 8;
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into_timed(
+    request: &Request,
+    out: &mut [u8],
+    timing: &mut StageTiming,
+) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
+        let t = std::time::Instant::now();
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+        timing.io_us = timing
+            .io_us
+            .saturating_add(t.elapsed().as_micros() as u64);
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
@@ -2070,7 +2245,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed();
+    timing.io_us = timing.io_us.saturating_add(elapsed.as_micros() as u64);
+    timing.read_retries = timing.read_retries.saturating_add(tries);
+    READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     result
 }
 
@@ -2078,11 +2256,18 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
-    fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    let mut timing = StageTiming::default();
     SCRATCH.with_borrow_mut(|scratch| {
-        let result =
-            into_destination_with(request, len, &mut scratch.pages, &mut scratch.bounce, fill);
+        let result = into_destination_with(
+            request,
+            len,
+            &mut scratch.pages,
+            &mut scratch.bounce,
+            &mut timing,
+            |out, _| fill(out),
+        );
         scratch.trim();
         result
     })
@@ -2098,42 +2283,88 @@ fn into_destination_with(
     len: usize,
     pages: &mut Vec<usize>,
     bounce: &mut Vec<u8>,
-    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    timing: &mut StageTiming,
+    mut fill: impl FnMut(&mut [u8], &mut StageTiming) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         let dst = request.destination as usize;
+        if request.options & (ZLIB | BCPACK) != 0 {
+            // Decode compressed payloads into cache-hot scratch RAM first so
+            // tight zlib/BCPack loops never trap into Windows VEH guard faults
+            // on `PAGE_READONLY` or uncommitted guest pages; then open guards
+            // once and bulk-copy.
+            let data = pooled_slice(bounce, len);
+            let n = fill(data, timing)?;
+            let t_guard = std::time::Instant::now();
+            let writing = victory_gpu::kernel_writing(dst, n);
+            timing.gpu_notify_us = timing
+                .gpu_notify_us
+                .saturating_add(t_guard.elapsed().as_micros() as u64);
+            let t_write = std::time::Instant::now();
+            // SAFETY: the title's destination holds `destination_size` bytes,
+            // at least `n <= len`, and nothing else writes it until completion.
+            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), n) };
+            out.copy_from_slice(&data[..n]);
+            timing.dest_write_us = timing
+                .dest_write_us
+                .saturating_add(t_write.elapsed().as_micros() as u64);
+            drop(writing);
+            let t_notify = std::time::Instant::now();
+            if super::xmem::stream_notice() {
+                victory_gpu::kernel_will_write(dst, n);
+            } else {
+                victory_gpu::title_memory_written(dst, n, false);
+            }
+            timing.gpu_notify_us = timing
+                .gpu_notify_us
+                .saturating_add(t_notify.elapsed().as_micros() as u64);
+            return Ok(());
+        }
         // Only raw file reads land through the kernel, which fails on guarded
-        // blocks instead of faulting into the GPU side's VEH. User-mode ZLIB /
-        // BCPack decompression and memory copies fault normally, so avoid
-        // holding `kernel_writing` (`GUARDS.lock`) across long CPU decodes.
-        let kernel_read = request.options & (ZLIB | BCPACK | MEMORY_SOURCE) == 0;
+        // blocks instead of faulting into the GPU side's VEH.
+        let kernel_read = request.options & MEMORY_SOURCE == 0;
+        let t_guard = std::time::Instant::now();
         let writing = kernel_read.then(|| victory_gpu::kernel_writing(dst, len));
+        if kernel_read {
+            timing.gpu_notify_us = timing
+                .gpu_notify_us
+                .saturating_add(t_guard.elapsed().as_micros() as u64);
+        }
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        let filled = fill(out, timing).map(drop);
         drop(writing);
         // Notify once the final bytes are in place so placed textures and
         // guarded buffers always observe the completed payload.
+        let t_notify = std::time::Instant::now();
         if super::xmem::stream_notice() {
             victory_gpu::kernel_will_write(dst, len);
         } else {
             victory_gpu::title_memory_written(dst, len, false);
         }
+        timing.gpu_notify_us = timing
+            .gpu_notify_us
+            .saturating_add(t_notify.elapsed().as_micros() as u64);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
+    let t_list = std::time::Instant::now();
     page_list_into(list, offset, len, pages);
+    timing.page_list_us = timing
+        .page_list_us
+        .saturating_add(t_list.elapsed().as_micros() as u64);
     // The title sees its destination through the pages its list names: if
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
     for _ in 0..3 {
-        into_pages(pages, offset, len, bounce, &mut fill)?;
+        into_pages(pages, offset, len, bounce, timing, &mut fill)?;
         if list_unchanged(list, offset, len, pages) {
             break;
         }
+        timing.list_changes = timing.list_changes.saturating_add(1);
         let prev_first = pages.first().copied();
         read_list_into(list, offset, len, pages);
         if !super::xmem::pages_known(pages, offset, len) {
@@ -2157,17 +2388,27 @@ fn into_pages(
     offset: usize,
     len: usize,
     bounce: &mut Vec<u8>,
-    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    timing: &mut StageTiming,
+    mut fill: impl FnMut(&mut [u8], &mut StageTiming) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+    let t_win = std::time::Instant::now();
+    let window = super::xmem::page_window(pages, offset, len);
+    timing.dest_write_us = timing
+        .dest_write_us
+        .saturating_add(t_win.elapsed().as_micros() as u64);
+    if let Some(mut window) = window {
+        let filled = fill(window.bytes(), timing).map(drop);
+        let t_notify = std::time::Instant::now();
         super::xmem::pages_written(pages, offset, len);
+        timing.gpu_notify_us = timing
+            .gpu_notify_us
+            .saturating_add(t_notify.elapsed().as_micros() as u64);
         return filled;
     }
     let data = pooled_slice(bounce, len);
-    let n = fill(data)?;
+    let n = fill(data, timing)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
@@ -2176,6 +2417,7 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
+    let t_write = std::time::Instant::now();
     let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
     let mut tries = 0;
     while !written && tries < retries {
@@ -2185,8 +2427,16 @@ fn into_pages(
         tries += 1;
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
+    timing.dest_write_us = timing
+        .dest_write_us
+        .saturating_add(t_write.elapsed().as_micros() as u64);
+    timing.page_retries = timing.page_retries.saturating_add(tries);
     if written {
+        let t_notify = std::time::Instant::now();
         super::xmem::pages_written(pages, offset, n);
+        timing.gpu_notify_us = timing
+            .gpu_notify_us
+            .saturating_add(t_notify.elapsed().as_micros() as u64);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
@@ -3346,5 +3596,148 @@ mod tests {
             assert_eq!(outputs[i], plain, "output {i}");
         }
         void(queue, 0x40);
+    }
+
+    #[test]
+    fn page_destination_zero_compressed_inflates_via_bounce_buffer() {
+        let plain = pattern(8192);
+        let packed = compress_zlib(&plain);
+        let mut dst = vec![0xAAu8; plain.len()];
+        let req = request(
+            ZLIB | MEMORY_SOURCE,
+            dst.as_mut_ptr().cast(),
+            dst.len(),
+            packed.as_ptr().cast_mut().cast(),
+            0,
+            packed.len(),
+        );
+        let mut pages = Vec::new();
+        let mut bounce = Vec::new();
+        let mut timing = StageTiming::default();
+        let dst_ptr = dst.as_ptr() as usize;
+        let mut saw_separate_bounce = false;
+        into_destination_with(
+            &req,
+            dst.len(),
+            &mut pages,
+            &mut bounce,
+            &mut timing,
+            |out, _| {
+                saw_separate_bounce = (out.as_ptr() as usize) != dst_ptr;
+                inflate(&packed, out)
+            },
+        )
+        .expect("bounce inflate succeeds");
+        assert!(
+            saw_separate_bounce,
+            "compressed PAGE_DESTINATION==0 must decode into scratch.bounce before copying to destination"
+        );
+        assert_eq!(dst, plain);
+    }
+
+    #[test]
+    fn decode_queue_prioritizes_fast_lane_with_bulk_anti_starvation() {
+        let make_item = |seq: u64, dst_size: u32| {
+            let now = Instant::now();
+            DecodeItem {
+                job: Job {
+                    lane: 1,
+                    seq,
+                    request: Request {
+                        options: ZLIB,
+                        source: std::ptr::null(),
+                        offset: 0,
+                        source_size: 1024,
+                        destination: std::ptr::null_mut(),
+                        destination_size: dst_size,
+                        intermediate_size: 0,
+                        page_offset: 0,
+                        tag: seq,
+                        name: std::ptr::null(),
+                    },
+                    note: Note::default(),
+                    staging: 0,
+                },
+                payload: DecodePayload::Memory,
+                started: now,
+                pushed_at: now,
+                timing: StageTiming::default(),
+                traced: None,
+            }
+        };
+
+        let queue = DecodeQueue::new(16);
+        // Enqueue 2 bulk (>128 KiB) requests first, then 6 fast (<=128 KiB) requests.
+        queue.push(make_item(100, 4 << 20));
+        queue.push(make_item(101, 2 << 20));
+        for seq in 1..=6 {
+            queue.push(make_item(seq, 16 << 10));
+        }
+        // First 4 pops come from fast lane, 5th yields to bulk (anti-starvation),
+        // then remaining 2 fast items pop ahead of the 2nd bulk item.
+        let popped: Vec<u64> = (0..8).map(|_| queue.pop().job.seq).collect();
+        assert_eq!(popped, vec![1, 2, 3, 4, 100, 5, 6, 101]);
+    }
+
+    #[test]
+    fn decode_queue_wakes_all_blocked_producers_without_lost_wakeup() {
+        use std::sync::Arc;
+        let make_item = |seq: u64| {
+            let now = Instant::now();
+            DecodeItem {
+                job: Job {
+                    lane: 1,
+                    seq,
+                    request: Request {
+                        options: ZLIB,
+                        source: std::ptr::null(),
+                        offset: 0,
+                        source_size: 1024,
+                        destination: std::ptr::null_mut(),
+                        destination_size: 4096,
+                        intermediate_size: 0,
+                        page_offset: 0,
+                        tag: seq,
+                        name: std::ptr::null(),
+                    },
+                    note: Note::default(),
+                    staging: 0,
+                },
+                payload: DecodePayload::Memory,
+                started: now,
+                pushed_at: now,
+                timing: StageTiming::default(),
+                traced: None,
+            }
+        };
+
+        let queue = Arc::new(DecodeQueue::new(4));
+        // Fill queue to capacity so both producer threads block on `self.space`.
+        for seq in 0..4 {
+            queue.push(make_item(seq));
+        }
+        let mut producers = Vec::new();
+        for p in 0..2u64 {
+            let q = Arc::clone(&queue);
+            producers.push(std::thread::spawn(move || {
+                for i in 0..4u64 {
+                    q.push(make_item(100 + p * 10 + i));
+                }
+            }));
+        }
+        // Wait briefly until both producers are blocked in `space.wait()`, then drain.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while queue.items.lock().unwrap().space_waiters < 2 && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut count = 0usize;
+        for _ in 0..12 {
+            let _ = queue.pop();
+            count += 1;
+        }
+        assert_eq!(count, 12);
+        for h in producers {
+            h.join().expect("producer completed without lost wakeup");
+        }
     }
 }

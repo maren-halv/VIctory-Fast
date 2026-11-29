@@ -74,8 +74,9 @@ const MOST: u64 = 512 << 20;
 /// views so a single small buffer in a multi-GB pool never locks 512 MiB.
 const EXPAND_STRETCH_CAP: u64 = 64 << 20;
 
-/// Cached heap chunk size for 64-bit committed `MEM_PRIVATE` regions.
-const PRIVATE_CHUNK: usize = 16 << 20;
+/// Cached heap chunk size for 64-bit committed `MEM_PRIVATE` regions (`4 MiB`
+/// balances region reuse against working-set slack under `VICTORY_INPLACE_PRIVATE_MB=1024`).
+const PRIVATE_CHUNK: usize = 4 << 20;
 
 /// Parses `VICTORY_PORT_EXPAND`: `0` off (default), `1`/`safe` non-VRAM 64-bit
 /// buffers and shared-fallback windows, `2`/`sections` adds 64-bit section-stretch
@@ -155,9 +156,19 @@ static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 /// regions currently cached in `REGIONS`.
 static PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Subset of [`PINNED_BYTES`] backed by `MEM_PRIVATE` regions (bounded by
+/// `VICTORY_INPLACE_PRIVATE_MB`, default `1024` MiB).
+static PRIVATE_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// Current pinned bytes held by `port::REGIONS`.
 pub(crate) fn pinned_bytes() -> u64 {
     PINNED_BYTES.load(Ordering::Relaxed)
+}
+
+/// Current pinned bytes held by `MEM_PRIVATE` regions in `port::REGIONS`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn private_pinned_bytes() -> u64 {
+    PRIVATE_PINNED_BYTES.load(Ordering::Relaxed)
 }
 
 /// The lowest start and highest end of every region (both 0: none), for a
@@ -301,10 +312,12 @@ fn placement_policy(
     port_on: bool,
     expand: u8,
     max_bytes: u64,
+    private_cap: u64,
 ) -> Option<(bool, bool)> {
     if start == 0 || len == 0 || start.checked_add(len).is_none() {
         return None;
     }
+    let bounded_private = private_cap > 0;
     if is_low(start, len) {
         if !port_on {
             return None;
@@ -316,18 +329,18 @@ fn placement_policy(
     }
     if window {
         if after_card_fallback {
-            // Shared-memory fallback window (BAR/VRAM declined): section-backed
-            // below expand=3 so L0 fallbacks do not hammer VirtualQuery under
-            // REGIONS.lock() or pin working set on low-hit MEM_PRIVATE chunks.
-            Some((true, expand >= 3))
+            // Overflow past the 640 MiB BAR tier: use bounded `MEM_PRIVATE`
+            // placement (`VICTORY_INPLACE_PRIVATE_MB`) before falling back to `l0_loose`.
+            Some((true, expand >= 3 || bounded_private))
         } else if expand >= 2 {
             Some((true, expand >= 3))
         } else {
             None
         }
     } else if !card_eligible {
-        // Non-card buffer (`< card_limits().0` or VRAM-refused): section-backed only
-        // below expand=3 to avoid pinning/bypassing MEM_PRIVATE indirect pools.
+        // Non-card buffer (`< card_limits().0` or VRAM-refused): keep section-only
+        // below `expand >= 3` so GPU-written indirect/argument buffers in `MEM_PRIVATE`
+        // never bypass shadow coherence when `VICTORY_INPLACE_PRIVATE_MB` is opted in.
         Some((true, expand >= 3))
     } else if expand >= 3 {
         Some((true, true))
@@ -377,7 +390,13 @@ pub(crate) fn place_for_buffer(start: u64, len: u64, card_eligible: bool) -> Opt
         on(),
         expand_mode(),
         expand_max_bytes(),
+        crate::inplace::private_most(),
     )?;
+    // Spec-Trap #8 (ST-5): never open `OpenExistingHeapFromAddress1` on pages
+    // overlapping a local-VRAM card buffer, GPU-only/Mode-2 buffer, or active tripwire.
+    let allow_private = allow_private
+        && !crate::shadow::overlaps_gpu_only_or_tripwired(start, len)
+        && !crate::shadow::overlaps_carded(start, len);
     place_with(start, len, false, allow_section, allow_private)
 }
 
@@ -393,10 +412,13 @@ pub(crate) fn place_for_window(start: u64, len: u64, after_card_fallback: bool) 
         on(),
         expand_mode(),
         expand_max_bytes(),
+        crate::inplace::private_most(),
     )?;
-    // Spec-Trap #8: never open `OpenExistingHeapFromAddress1` on pages that
-    // overlap a GPU-only/Mode-2 tripwire-eligible card buffer or active tripwire.
-    let allow_private = allow_private && !crate::shadow::overlaps_gpu_only_or_tripwired(start, len);
+    // Spec-Trap #8 (ST-5): never open `OpenExistingHeapFromAddress1` on pages that
+    // overlap a local-VRAM card buffer, GPU-only/Mode-2 buffer, or active tripwire.
+    let allow_private = allow_private
+        && !crate::shadow::overlaps_gpu_only_or_tripwired(start, len)
+        && !crate::shadow::overlaps_carded(start, len);
     place_with(start, len, true, allow_section, allow_private)
 }
 
@@ -628,31 +650,45 @@ fn open_section_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Regio
 /// Opens a cached `MEM_PRIVATE` committed sub-range covering `[at, end)` via
 /// `OpenExistingHeapFromAddress1`, expanding to a `PRIVATE_CHUNK` boundary when
 /// the full chunk is committed in the same `AllocationBase` and disjoint from
-/// existing cached regions and GPU-only/tripwire-eligible buffers (Spec-Trap #8).
+/// existing cached regions, guard/protected pages, and GPU-only/tripwire-eligible
+/// buffers (Spec-Trap #8 / ST-5).
 fn open_private_region(device: &ID3D12Device, at: u64, end: u64, existing: &[Region]) -> Result<Region, (usize, String)> {
+    let private_cap = crate::inplace::private_most();
+    if private_cap == 0 {
+        return Err((5, "MEM_PRIVATE placement disabled (VICTORY_INPLACE_PRIVATE_MB=0)".to_owned()));
+    }
     let generation = crate::inplace_sections::mapping_generation();
     let Some((chunk_start, chunk_len)) = crate::inplace_sections::private_chunk_bounds(at as usize, end as usize, PRIVATE_CHUNK) else {
         return Err((4, "private memory is not committed read-write within one allocation".to_owned()));
     };
     let (mut first, mut bytes) = (chunk_start as u64, chunk_len as u64);
+    let range_blocked = |start: u64, len: u64| -> bool {
+        crate::shadow::overlaps_gpu_only_or_tripwired(start, len)
+            || crate::shadow::overlaps_carded(start, len)
+            || crate::watch::guarded(start as usize, start.saturating_add(len) as usize)
+    };
     if (first < at || first + bytes > end)
-        && (existing.iter().any(|r| r.end > first && r.start < first + bytes)
-            || crate::shadow::overlaps_gpu_only_or_tripwired(first, bytes))
+        && (existing.iter().any(|r| r.end > first && r.start < first + bytes) || range_blocked(first, bytes))
     {
         (first, bytes) = (at, end - at);
     }
-    if crate::shadow::overlaps_gpu_only_or_tripwired(first, bytes) {
-        return Err((5, "private range overlaps GPU-only/tripwire-eligible buffer".to_owned()));
+    if range_blocked(first, bytes) {
+        return Err((5, "private range overlaps GPU-only/tripwire or guarded pages".to_owned()));
     }
     if bytes > MOST {
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
     }
+    if !crate::inplace_sections::try_reserve_budget(&PRIVATE_PINNED_BYTES, bytes, private_cap) {
+        return Err((5, format!("{bytes:#x} bytes would exceed VICTORY_INPLACE_PRIVATE_MB budget")));
+    }
     let limit = crate::inplace::most().saturating_sub(crate::inplace::pinned_bytes());
     if !crate::inplace_sections::try_reserve_budget(&PINNED_BYTES, bytes, limit) {
+        crate::inplace_sections::release_budget(&PRIVATE_PINNED_BYTES, bytes);
         return Err((5, format!("{bytes:#x} bytes would exceed VICTORY_INPLACE_MB budget")));
     }
     if crate::inplace_sections::mapping_generation() != generation {
         crate::inplace_sections::release_budget(&PINNED_BYTES, bytes);
+        crate::inplace_sections::release_budget(&PRIVATE_PINNED_BYTES, bytes);
         return Err((3, "remapped concurrently before opening private heap".to_owned()));
     }
     match crate::inplace::open(device, crate::inplace::From::Part(first as usize, bytes as usize)) {
@@ -660,6 +696,7 @@ fn open_private_region(device: &ID3D12Device, at: u64, end: u64, existing: &[Reg
             if crate::inplace_sections::mapping_generation() != generation {
                 drop(heap);
                 crate::inplace_sections::release_budget(&PINNED_BYTES, bytes);
+                crate::inplace_sections::release_budget(&PRIVATE_PINNED_BYTES, bytes);
                 return Err((3, "remapped concurrently while opening private heap".to_owned()));
             }
             tracing::debug!(
@@ -671,6 +708,7 @@ fn open_private_region(device: &ID3D12Device, at: u64, end: u64, existing: &[Reg
         }
         Err(e) => {
             crate::inplace_sections::release_budget(&PINNED_BYTES, bytes);
+            crate::inplace_sections::release_budget(&PRIVATE_PINNED_BYTES, bytes);
             Err((5, format!("private region refused by the host: {e}")))
         }
     }
@@ -718,13 +756,18 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
     let mut dropped: Vec<(ID3D12Heap, Option<Arc<OwnedView>>)> = Vec::new();
     let mut released_bytes = 0u64;
+    let mut released_private_bytes = 0u64;
     {
         let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < regions.len() {
             if regions[i].end > at && regions[i].start < end {
                 let r = regions.swap_remove(i);
-                released_bytes += r.end - r.start;
+                let sz = r.end - r.start;
+                released_bytes += sz;
+                if r.private {
+                    released_private_bytes += sz;
+                }
                 dropped.push((r.heap, r.view));
             } else {
                 i += 1;
@@ -738,6 +781,9 @@ pub(crate) fn forget(at: usize, len: usize) {
     }
     if released_bytes > 0 {
         crate::inplace_sections::release_budget(&PINNED_BYTES, released_bytes);
+    }
+    if released_private_bytes > 0 {
+        crate::inplace_sections::release_budget(&PRIVATE_PINNED_BYTES, released_private_bytes);
     }
     for (heap, view) in dropped {
         // Tuple field order drops `heap` before `view` (`UnmapViewOfFile`) once retired.
@@ -913,29 +959,35 @@ mod tests {
         let low_addr = 0x1eed_0000u64;
         let high_addr = 0xf_dd3e_0000u64;
         let cap = 32 << 20;
+        let priv_cap = 1024 << 20;
 
         // Mode 0 (`VICTORY_PORT_CONSTANTS=1` only): 32-bit section only; 64-bit rejected.
-        assert_eq!(placement_policy(low_addr, 16 << 20, false, true, false, true, 0, cap), Some((true, false)));
-        assert_eq!(placement_policy(high_addr, 128 << 10, false, false, false, true, 0, cap), None);
-        assert_eq!(placement_policy(0, 4 << 20, true, false, false, true, 3, cap), None);
+        assert_eq!(placement_policy(low_addr, 16 << 20, false, true, false, true, 0, cap, priv_cap), Some((true, false)));
+        assert_eq!(placement_policy(high_addr, 128 << 10, false, false, false, true, 0, cap, priv_cap), None);
+        assert_eq!(placement_policy(0, 4 << 20, true, false, false, true, 3, cap, priv_cap), None);
 
-        // Mode 1 (safe): non-card 64-bit section buffers and shared-fallback section windows
-        // allowed (no MEM_PRIVATE); card-eligible 64-bit buffers and pre-BAR windows stay on VRAM/BAR.
-        assert_eq!(placement_policy(high_addr, 128 << 10, false, false, false, true, 1, cap), Some((true, false)));
-        assert_eq!(placement_policy(high_addr, 12 << 20, false, true, false, true, 1, cap), None);
-        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, false, true, 1, cap), None);
-        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, true, true, 1, cap), Some((true, false)));
+        // Mode 1 (safe): non-card 64-bit section buffers; shared-fallback windows allow
+        // bounded MEM_PRIVATE when `private_cap > 0`, opt-out when `private_cap == 0`.
+        assert_eq!(placement_policy(high_addr, 128 << 10, false, false, false, true, 1, cap, priv_cap), Some((true, false)));
+        assert_eq!(placement_policy(high_addr, 12 << 20, false, true, false, true, 1, cap, priv_cap), None);
+        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, false, true, 1, cap, priv_cap), None);
+        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, true, true, 1, cap, priv_cap), Some((true, true)));
+        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, true, true, 1, cap, 0), Some((true, false)));
 
-        // Mode 2 (sections): adds 64-bit section-stretch buffers <= cap (e.g. 11-24 MiB Pool A)
-        // and section windows (no MEM_PRIVATE below expand=3), keeping > cap GPU-hot heaps in VRAM.
-        assert_eq!(placement_policy(high_addr, 24 << 20, false, true, false, true, 2, cap), Some((true, false)));
-        assert_eq!(placement_policy(high_addr, 50 << 20, false, true, false, true, 2, cap), None);
-        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, false, true, 2, cap), Some((true, false)));
-        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, true, true, 2, cap), Some((true, false)));
+        // Mode 2 (sections + opt-in bounded MEM_PRIVATE on overflow windows only):
+        // non-card 64-bit buffers stay section-only below expand=3; pre-BAR windows
+        // stay section-only so 640 MiB BAR fills first (ST-3).
+        assert_eq!(placement_policy(high_addr, 24 << 20, false, true, false, true, 2, cap, priv_cap), Some((true, false)));
+        assert_eq!(placement_policy(high_addr, 50 << 20, false, true, false, true, 2, cap, priv_cap), None);
+        assert_eq!(placement_policy(high_addr, 128 << 10, false, false, false, true, 2, cap, priv_cap), Some((true, false)));
+        assert_eq!(placement_policy(high_addr, 128 << 10, false, false, false, true, 2, cap, 0), Some((true, false)));
+        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, false, true, 2, cap, priv_cap), Some((true, false)));
+        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, true, true, 2, cap, priv_cap), Some((true, true)));
+        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, true, true, 2, cap, 0), Some((true, false)));
 
         // Mode 3 (all): places all 64-bit buffers (section + private) regardless of size cap.
-        assert_eq!(placement_policy(high_addr, 90 << 20, false, true, false, true, 3, cap), Some((true, true)));
-        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, false, true, 3, cap), Some((true, true)));
+        assert_eq!(placement_policy(high_addr, 90 << 20, false, true, false, true, 3, cap, priv_cap), Some((true, true)));
+        assert_eq!(placement_policy(high_addr, 1 << 20, true, false, false, true, 3, cap, priv_cap), Some((true, true)));
     }
 
     /// A `SEC_RESERVE` stretch where only an interior sub-range is committed:
@@ -1130,6 +1182,7 @@ mod tests {
             assert!(!mem::VirtualAlloc(base.add(4 * K).cast(), 4 * K, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null());
 
             let pinned_before = pinned_bytes();
+            let private_before = private_pinned_bytes();
             let regions_before = REGIONS.lock().unwrap().len();
             let start = base.add(4 * K) as u64 + 0x40;
             let len = (2 * K) as u64;
@@ -1142,6 +1195,7 @@ mod tests {
             assert_eq!(p1.bias, 0x40);
             assert_eq!(REGIONS.lock().unwrap().len(), regions_before + 1);
             assert_eq!(pinned_bytes(), pinned_before + (3 * K) as u64);
+            assert_eq!(private_pinned_bytes(), private_before + (3 * K) as u64);
 
             // Second buffer inside the same cached 3-page private region reuses it!
             let p2 = place_in_with(&device, base.add(5 * K) as u64, K as u64, true, true).expect("cached private region reused");
@@ -1156,6 +1210,7 @@ mod tests {
             drop((p1, p2));
             forget(base as usize, 16 * K);
             assert_eq!(pinned_bytes(), pinned_before);
+            assert_eq!(private_pinned_bytes(), private_before);
             // Drain retired heaps in this test by checking VirtualFree succeeds once retired.
             // (In unit tests without Host retire loop, drop of retired items happens on sweep;
             // verify region is gone from `REGIONS` and budget restored.)

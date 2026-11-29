@@ -18,6 +18,16 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+/// Number of striped shards protecting `watch::JOURNAL_NOTES` (indexed by
+/// `(page_addr >> 16) & (JOURNAL_SHARDS - 1)` with no global outer `RwLock`).
+pub(crate) const JOURNAL_SHARDS: usize = 64;
+
+/// Maps a 64 KiB page byte address to its striped `JOURNAL_NOTES` shard index.
+#[inline]
+pub(crate) const fn journal_shard_for_addr(page_addr: usize) -> usize {
+    (page_addr >> 16) & (JOURNAL_SHARDS - 1)
+}
+
 /// Whether the switch is on (`crate::watch::port_journal`).
 pub(crate) fn on() -> bool {
     crate::watch::port_journal()
@@ -272,6 +282,15 @@ mod tests {
         for (call, round) in given {
             let at = began[&round];
             assert!(at > call, "round {round} began at {at}, before call at {call}");
+        }
+    }
+
+    #[test]
+    fn journal_shard_for_addr_stripes_64k_pages_across_64_shards() {
+        for page in 0..128usize {
+            let addr = page << 16;
+            assert_eq!(journal_shard_for_addr(addr), page % JOURNAL_SHARDS);
+            assert_eq!(journal_shard_for_addr(addr + 0x1234), page % JOURNAL_SHARDS);
         }
     }
 }

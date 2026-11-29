@@ -26,12 +26,23 @@ const HEAP_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+fn enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    // Default OFF: live captures confirmed native occlusion queries still cull
+    // interior MLO shells for ~45 s on scene transitions; keep opt-in via `=1`.
+    value.is_some_and(|v| v != "0")
+}
+
+#[inline]
+fn can_record_query(queries_enabled: bool, list_open: bool) -> bool {
+    queries_enabled && list_open
+}
+
 /// Whether native host D3D12 query heaps, query resolution, predication, and
-/// host queue timestamp frequency are enabled (`VICTORY_QUERIES=1` enables;
-/// default off until live-verified under the D3D12 debug layer).
+/// host queue timestamp frequency are enabled (default OFF; set
+/// `VICTORY_QUERIES=1` to opt in).
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUERIES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| enabled_for(std::env::var_os("VICTORY_QUERIES").as_deref()))
 }
 
 #[repr(C)]
@@ -102,6 +113,13 @@ fn heap_accepts_query(heap_kind: u32, query_kind: u32) -> bool {
         10 => heap_kind == 8,
         _ => false,
     }
+}
+
+/// Whether a console `D3D12_QUERY_TYPE` is an occlusion query (`OCCLUSION` or
+/// `BINARY_OCCLUSION`) whose sample counter is affected by internal graphics
+/// passes (`pass_plane`).
+fn is_occlusion_query(kind: u32) -> bool {
+    matches!(kind, 0 | 1)
 }
 
 /// Validates a query index and heap/type pair for `BeginQuery` or `EndQuery`.
@@ -234,7 +252,7 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 /// and the arguments are valid. Returns `false` if skipped or rejected.
 #[cfg(windows)]
 pub(crate) fn begin_query(list: &HostList, heap: This, kind: u32, index: u32) -> bool {
-    if !enabled() {
+    if !can_record_query(enabled(), list.is_open()) {
         return false;
     }
     let Some(heap) = heap_ref(heap) else {
@@ -250,8 +268,12 @@ pub(crate) fn begin_query(list: &HostList, heap: This, kind: u32, index: u32) ->
         return false;
     };
     list.keep(host_heap);
+    list.note_gpu_work();
     // SAFETY: an open host command list and validated query heap/type/index.
     unsafe { list.list.BeginQuery(host_heap, host_kind, index) };
+    if is_occlusion_query(kind) {
+        list.note_occlusion_begin(host_heap, host_kind, index);
+    }
     true
 }
 
@@ -259,7 +281,7 @@ pub(crate) fn begin_query(list: &HostList, heap: This, kind: u32, index: u32) ->
 /// and the arguments are valid. Returns `false` if skipped or rejected.
 #[cfg(windows)]
 pub(crate) fn end_query(list: &HostList, heap: This, kind: u32, index: u32) -> bool {
-    if !enabled() {
+    if !can_record_query(enabled(), list.is_open()) {
         return false;
     }
     let Some(heap) = heap_ref(heap) else {
@@ -275,8 +297,12 @@ pub(crate) fn end_query(list: &HostList, heap: This, kind: u32, index: u32) -> b
         return false;
     };
     list.keep(host_heap);
+    list.note_gpu_work();
     // SAFETY: an open host command list and validated query heap/type/index.
     unsafe { list.list.EndQuery(host_heap, host_kind, index) };
+    if is_occlusion_query(kind) {
+        list.note_occlusion_end(host_heap, host_kind, index);
+    }
     true
 }
 
@@ -293,7 +319,7 @@ pub(crate) fn resolve_query_data(
     buffer: This,
     offset: u64,
 ) -> bool {
-    if !enabled() {
+    if !can_record_query(enabled(), list.is_open()) {
         return false;
     }
     let Some(heap) = heap_ref(heap) else {
@@ -334,32 +360,96 @@ pub(crate) fn resolve_query_data(
         return false;
     };
 
+    // Pin the destination range out of Mode-1/Mode-2 GPU-only copyback elision
+    // so CPU-read query results (e.g., occlusion sample counts) always land in
+    // guest RAM and never read stale zeros.
+    shadow.pin_cpu_read(address, total_bytes, "ResolveQueryData");
+
     // Refresh current guest bytes first so the shadow's pre-submission snapshot
     // captures the prior contents (including non-zero values overwritten by 0).
     shadow.refresh(list, address, total_bytes);
     list.keep(host_heap);
     list.keep_shadow(shadow.clone());
+    list.note_gpu_work();
 
-    let before = [
-        uav_barrier(),
-        crate::host::transition(
+    if let Some(list7) = list.enhanced_barriers() {
+        // Under Enhanced Barriers, buffers stay stateless (`COMMON`), avoiding
+        // legacy `COMMON -> COPY_DEST` state-tracking errors when the same shared
+        // shadow buffer was already promoted to `PREDICATION` or `UAV` in this list.
+        let pre = [D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL,
+            SyncAfter: D3D12_BARRIER_SYNC_COPY,
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+            // SAFETY: borrowed COM pointer; `shadow` is kept alive on `list`.
+            pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+            Offset: 0,
+            Size: u64::MAX,
+        }];
+        let post = [D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL,
+            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            // SAFETY: borrowed COM pointer; `shadow` is kept alive on `list`.
+            pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+            Offset: 0,
+            Size: u64::MAX,
+        }];
+        // SAFETY: an open host command list; `host_heap` and `shadow` are kept
+        // alive on `list`; range and 8-byte alignment are validated above.
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: pre.as_ptr(),
+                },
+            }]);
+            list.list.ResolveQueryData(
+                host_heap,
+                host_kind,
+                first,
+                count,
+                &shadow.buffer,
+                shadow_offset,
+            );
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: post.as_ptr(),
+                },
+            }]);
+        }
+    } else {
+        let before = [
+            uav_barrier(),
+            crate::host::transition(
+                &shadow.buffer,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ),
+        ];
+        let after = [crate::host::transition(
             &shadow.buffer,
-            D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COPY_DEST,
-        ),
-    ];
-    let after = [crate::host::transition(
-        &shadow.buffer,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_COMMON,
-    )];
-    // SAFETY: an open host command list; `host_heap` and `shadow` are kept
-    // alive on `list`; range and 8-byte alignment are validated above.
-    unsafe {
-        list.list.ResourceBarrier(&before);
-        list.list
-            .ResolveQueryData(host_heap, host_kind, first, count, &shadow.buffer, shadow_offset);
-        list.list.ResourceBarrier(&after);
+            D3D12_RESOURCE_STATE_COMMON,
+        )];
+        // SAFETY: an open host command list; `host_heap` and `shadow` are kept
+        // alive on `list`; range and 8-byte alignment are validated above.
+        unsafe {
+            list.list.ResourceBarrier(&before);
+            list.list.ResolveQueryData(
+                host_heap,
+                host_kind,
+                first,
+                count,
+                &shadow.buffer,
+                shadow_offset,
+            );
+            list.list.ResourceBarrier(&after);
+        }
     }
 
     shadow.gpu_writes(list, address, total_bytes);
@@ -377,10 +467,11 @@ pub(crate) fn set_predication(
     offset: u64,
     operation: u32,
 ) -> bool {
-    if !enabled() {
+    if !can_record_query(enabled(), list.is_open()) {
         return false;
     }
     if buffer.is_null() {
+        list.set_active_predication(None);
         // SAFETY: an open host command list; `None` clears predication.
         unsafe {
             list.list
@@ -419,17 +510,46 @@ pub(crate) fn set_predication(
 
     shadow.refresh(list, address, 8);
     list.keep_shadow(shadow.clone());
+    list.set_active_predication(Some((shadow.clone(), shadow_offset, host_op)));
 
-    // Ensure prior GPU UAV writes complete before predication reads the buffer.
-    // `resolve_query_data` already transitioned `COPY_DEST -> COMMON`, and
-    // `COMMON` implicitly promotes to `PREDICATION` on a DIRECT list.
-    let barrier = [uav_barrier()];
-    // SAFETY: an open host command list; `shadow` is kept alive on `list`;
-    // offset is 8-byte aligned and within bounds.
-    unsafe {
-        list.list.ResourceBarrier(&barrier);
-        list.list
-            .SetPredication(Some(&shadow.buffer), shadow_offset, host_op);
+    // Ensure prior GPU UAV/copy writes complete before predication reads the buffer.
+    // Only emit an Enhanced Barrier when the list already has GPU work (to avoid
+    // `id=1356` on barrier-only lists); otherwise a legacy UAV barrier suffices.
+    if list.has_gpu_work()
+        && let Some(list7) = list.enhanced_barriers()
+    {
+        let barrier = [D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            // SAFETY: borrowed COM pointer; `shadow` is kept alive on `list`.
+            pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+            Offset: 0,
+            Size: u64::MAX,
+        }];
+        // SAFETY: an open host command list; `shadow` is kept alive on `list`.
+        unsafe {
+            list7.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: barrier.as_ptr(),
+                },
+            }]);
+            list.list
+                .SetPredication(Some(&shadow.buffer), shadow_offset, host_op);
+        }
+    } else {
+        // SAFETY: an open host command list; `shadow` is kept alive on `list`;
+        // offset is 8-byte aligned and within bounds.
+        unsafe {
+            if !list.is_uav_clean() {
+                list.list.ResourceBarrier(&[uav_barrier()]);
+            }
+            list.list
+                .SetPredication(Some(&shadow.buffer), shadow_offset, host_op);
+        }
     }
     true
 }
@@ -669,6 +789,94 @@ mod tests {
         assert_eq!(map_predication_op(0), Some(D3D12_PREDICATION_OP_EQUAL_ZERO));
         assert_eq!(map_predication_op(1), Some(D3D12_PREDICATION_OP_NOT_EQUAL_ZERO));
         assert_eq!(map_predication_op(2), None);
+    }
+
+    #[test]
+    fn queries_default_disabled_with_one_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!enabled_for(None));
+        assert!(enabled_for(Some(OsStr::new("1"))));
+        assert!(enabled_for(Some(OsStr::new("true"))));
+        assert!(!enabled_for(Some(OsStr::new("0"))));
+        assert!(can_record_query(true, true));
+        assert!(!can_record_query(true, false));
+        assert!(!can_record_query(false, true));
+    }
+
+    #[test]
+    fn occlusion_query_kind_classification() {
+        assert!(is_occlusion_query(0)); // OCCLUSION
+        assert!(is_occlusion_query(1)); // BINARY_OCCLUSION
+        for kind in [2, 3, 4, 5, 6, 7, 10, 99] {
+            assert!(!is_occlusion_query(kind), "kind {kind} is not an occlusion query");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_query_pin_cpu_read_blocks_mode2_promotion_and_demotes_overlap() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PIECE: usize = 64 << 10;
+        const PIECES: usize = 16;
+        const LEN: usize = PIECES * PIECE;
+
+        // SAFETY: dedicated 1 MiB guest allocation owned by this test.
+        let guest = unsafe {
+            VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as *mut u8;
+        assert!(!guest.is_null());
+        let mut staging = vec![0u8; LEN];
+        let shadow = crate::shadow::Shadow::unbacked(guest as u64, staging.as_mut_ptr(), LEN as u64, true);
+
+        let run_a: Vec<(usize, usize)> = (0..4).map(|p| (p * PIECE, (p + 1) * PIECE)).collect();
+        let run_b: Vec<(usize, usize)> = (8..12).map(|p| (p * PIECE, (p + 1) * PIECE)).collect();
+
+        // Pin piece 1 (e.g. a ResolveQueryData destination inside run_a) before warmup.
+        shadow.pin_cpu_read(guest as u64 + PIECE as u64, 480, "ResolveQueryData");
+
+        // Promote both runs: run_a has piece 1 pinned so it cannot form a 4-piece run,
+        // while disjoint run_b promotes normally.
+        shadow.mode2_note_fetched_for_test(&run_a, 2, false);
+        shadow.mode2_note_fetched_for_test(&run_b, 2, false);
+        shadow.mode2_note_fetched_for_test(&run_a, 2, false);
+        shadow.mode2_note_fetched_for_test(&run_b, 2, false);
+
+        for p in 0..4 {
+            assert!(!shadow.piece_is_gpu_only(p), "pinned run_a piece {p} must not promote");
+        }
+        for p in 8..12 {
+            assert!(shadow.piece_is_gpu_only(p), "disjoint run_b piece {p} should promote");
+        }
+
+        // Now pin an offset inside already-promoted run_b (piece 9): run_b must demote
+        // immediately and stay unpromoted across subsequent GPU fetches.
+        shadow.pin_cpu_read(guest as u64 + (9 * PIECE) as u64 + 64, 512, "ResolveQueryData");
+        for p in 8..12 {
+            assert!(!shadow.piece_is_gpu_only(p), "overlapped run_b piece {p} must demote");
+        }
+        shadow.mode2_note_fetched_for_test(&run_b, 2, false);
+        shadow.mode2_note_fetched_for_test(&run_b, 2, false);
+        for p in 8..12 {
+            assert!(!shadow.piece_is_gpu_only(p), "pinned run_b piece {p} must never re-promote");
+        }
+
+        // Whole-buffer `demote_gpu_only` must also permanently block Mode-2 promotion on
+        // untouched pieces (run_c = pieces 12..16).
+        let run_c: Vec<(usize, usize)> = (12..16).map(|p| (p * PIECE, (p + 1) * PIECE)).collect();
+        shadow.demote_gpu_only("test whole-buffer demote");
+        shadow.mode2_note_fetched_for_test(&run_c, 2, false);
+        shadow.mode2_note_fetched_for_test(&run_c, 2, false);
+        for p in 12..16 {
+            assert!(!shadow.piece_is_gpu_only(p), "demote_gpu_only must permanently block Mode-2 piece {p}");
+        }
+
+        drop(shadow);
+        // SAFETY: freeing the test's own `VirtualAlloc` block.
+        unsafe {
+            VirtualFree(guest.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[cfg(windows)]
@@ -1294,6 +1502,274 @@ float4 ps_main() : SV_Target {
             assert_eq!(vals[2], 64 * 64, "NOT_EQUAL_ZERO with 0 must allow draw");
             assert_eq!(vals[3], 0, "NOT_EQUAL_ZERO with non-zero must skip draw");
             assert_eq!(vals[4], 64 * 64, "cleared predication must allow draw");
+        }
+
+        /// Verifies `ResolveQueryData` -> `SetPredication` -> `DrawInstanced` ->
+        /// `ResolveQueryData` on the *same* shared buffer (mirroring Victory's
+        /// shared shadow buffers) works cleanly with Enhanced Barriers.
+        #[test]
+        fn warp_shared_buffer_resolve_and_predication() {
+            let Some(mut gpu) = WarpDevice::new() else {
+                return;
+            };
+            let Ok(list7) = gpu.list.cast::<ID3D12GraphicsCommandList7>() else {
+                return;
+            };
+            let mut opt12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: valid query struct.
+            let enhanced_ok = unsafe {
+                gpu.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS12,
+                        (&raw mut opt12).cast(),
+                        size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                    )
+                    .is_ok()
+                    && opt12.EnhancedBarriersSupported.as_bool()
+            };
+            if !enhanced_ok {
+                return;
+            }
+            let heap = create_host_heap_on(
+                &gpu.device,
+                Desc { kind: 0, count: 4, nodes: 0 },
+            )
+            .expect("OCCLUSION query heap");
+            let (_rt, rtv_heap) = gpu.render_target(64, 64);
+            let (root, pso) = gpu.fullscreen_pso();
+            let shared = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+            let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+            let vp = D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 64.0,
+                Height: 64.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let scissor = RECT { left: 0, top: 0, right: 64, bottom: 64 };
+            let buf_barrier = |sb, sa, ab, aa| {
+                [D3D12_BUFFER_BARRIER {
+                    SyncBefore: sb,
+                    SyncAfter: sa,
+                    AccessBefore: ab,
+                    AccessAfter: aa,
+                    // SAFETY: borrowed COM pointer kept alive by `shared`.
+                    pResource: unsafe { std::mem::transmute_copy(&shared) },
+                    Offset: 0,
+                    Size: u64::MAX,
+                }]
+            };
+            // SAFETY: open list, live resources.
+            unsafe {
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                gpu.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                gpu.list.RSSetViewports(&[vp]);
+                gpu.list.RSSetScissorRects(&[scissor]);
+                gpu.list.SetGraphicsRootSignature(&root);
+                gpu.list.SetPipelineState(&pso);
+                gpu.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                gpu.list.DrawInstanced(0, 1, 0, 0);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+
+                let b1 = buf_barrier(
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                );
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b1.as_ptr() },
+                }]);
+                gpu.list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0, 1, &shared, 0);
+                let b2 = buf_barrier(
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                );
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b2.as_ptr() },
+                }]);
+                gpu.list.SetPredication(Some(&shared), 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+                gpu.list.DrawInstanced(3, 1, 0, 0);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+                gpu.list.SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+
+                let b3 = buf_barrier(
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                );
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b3.as_ptr() },
+                }]);
+                gpu.list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_OCCLUSION, 1, 1, &shared, 8);
+                let b4 = buf_barrier(
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                );
+                list7.Barrier(&[D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b4.as_ptr() },
+                }]);
+                gpu.list.CopyBufferRegion(&readback, 0, &shared, 0, 16);
+            }
+            gpu.execute_and_wait();
+            let vals = gpu.read_u64s(&readback, 2);
+            assert_eq!(vals, vec![0, 0]);
+        }
+
+        /// Verifies pausing an active occlusion query (`EndQuery`) around an
+        /// internal fullscreen graphics pass (`pass_plane`) and resuming it
+        /// (`BeginQuery`) excludes internal samples and produces zero D3D12
+        /// Debug Layer warnings/errors on the same command list.
+        #[test]
+        fn warp_occlusion_pause_resume_excludes_internal_pass_and_is_debug_clean() {
+            // Note: never call `ID3D12Debug::EnableDebugLayer()` mid-process here,
+            // because D3D12 immediately removes all previously created `ID3D12Device`
+            // singletons shared by other tests in the same test binary.
+            let Some(mut gpu) = WarpDevice::new() else {
+                return;
+            };
+
+            let info_queue = gpu.device.cast::<ID3D12InfoQueue>().ok();
+            if let Some(iq) = &info_queue {
+                // SAFETY: clearing any pre-test messages on the test device's info queue.
+                unsafe { iq.ClearStoredMessages() };
+            }
+
+            let heap = create_host_heap_on(
+                &gpu.device,
+                Desc { kind: 0, count: 4, nodes: 0 },
+            )
+            .expect("OCCLUSION query heap");
+            let (_rt, rtv_heap) = gpu.render_target(64, 64);
+            let (root, pso) = gpu.fullscreen_pso();
+            let resolved = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
+            let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            let vp = D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 64.0,
+                Height: 64.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let scissor = RECT { left: 0, top: 0, right: 64, bottom: 64 };
+
+            // SAFETY: open command list, live pipeline, RTV, query heap, and buffers.
+            unsafe {
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                gpu.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                gpu.list.RSSetViewports(&[vp]);
+                gpu.list.RSSetScissorRects(&[scissor]);
+                gpu.list.SetGraphicsRootSignature(&root);
+                gpu.list.SetPipelineState(&pso);
+                gpu.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+                // Slot 0 (OCCLUSION): pause before internal fullscreen draw, resume, empty guest draw -> 0.
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                gpu.list.DrawInstanced(3, 1, 0, 0); // simulated pass_plane fullscreen draw
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+                gpu.list.DrawInstanced(0, 1, 0, 0); // guest draw (0 samples)
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+
+                // Slot 1 (OCCLUSION): pause before internal fullscreen draw, resume, visible guest draw -> 4096.
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+                gpu.list.DrawInstanced(3, 1, 0, 0); // simulated pass_plane fullscreen draw
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+                gpu.list.DrawInstanced(3, 1, 0, 0); // visible guest draw
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 1);
+
+                // Slot 2 (BINARY_OCCLUSION): pause before internal fullscreen draw, empty guest draw -> 0.
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2);
+                gpu.list.DrawInstanced(3, 1, 0, 0);
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2);
+                gpu.list.DrawInstanced(0, 1, 0, 0);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2);
+
+                // Slot 3 (BINARY_OCCLUSION): pause before internal fullscreen draw, visible guest draw -> 1.
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3);
+                gpu.list.DrawInstanced(3, 1, 0, 0);
+                gpu.list.BeginQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3);
+                gpu.list.DrawInstanced(3, 1, 0, 0);
+                gpu.list.EndQuery(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3);
+
+                gpu.list.ResourceBarrier(&[crate::host::transition(
+                    &resolved,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                gpu.list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0, 2, &resolved, 0);
+                gpu.list
+                    .ResolveQueryData(&heap, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2, &resolved, 16);
+                gpu.list.ResourceBarrier(&[crate::host::transition(
+                    &resolved,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                gpu.list.CopyBufferRegion(&readback, 0, &resolved, 0, 32);
+            }
+
+            gpu.execute_and_wait();
+            let vals = gpu.read_u64s(&readback, 4);
+            assert_eq!(vals[0], 0, "paused internal pass must not pollute empty OCCLUSION query");
+            assert_eq!(vals[1], 64 * 64, "resumed OCCLUSION query must count guest draw");
+            assert_eq!(vals[2], 0, "paused internal pass must not pollute empty BINARY_OCCLUSION query");
+            assert_eq!(vals[3], 1, "resumed BINARY_OCCLUSION query must count guest draw");
+
+            if let Some(iq) = &info_queue {
+                // SAFETY: reading stored messages from the test device's `ID3D12InfoQueue`.
+                let count = unsafe { iq.GetNumStoredMessagesAllowedByRetrievalFilter() };
+                let mut problems = Vec::new();
+                for i in 0..count {
+                    let mut len = 0usize;
+                    // SAFETY: two-call D3D12 GetMessage sizing pattern.
+                    if unsafe { iq.GetMessage(i, None, &mut len) }.is_ok() && len > 0 {
+                        let mut buf = vec![0u8; len];
+                        let ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if unsafe { iq.GetMessage(i, Some(ptr), &mut len) }.is_ok() {
+                            let msg = unsafe { &*ptr };
+                            if matches!(
+                                msg.Severity,
+                                D3D12_MESSAGE_SEVERITY_CORRUPTION
+                                    | D3D12_MESSAGE_SEVERITY_ERROR
+                                    | D3D12_MESSAGE_SEVERITY_WARNING
+                            ) {
+                                let text = unsafe {
+                                    std::ffi::CStr::from_ptr(msg.pDescription.cast())
+                                        .to_string_lossy()
+                                        .into_owned()
+                                };
+                                problems.push(format!("sev={} id={} {}", msg.Severity.0, msg.ID.0, text));
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    problems.is_empty(),
+                    "D3D12 Debug Layer reported messages on occlusion pause/resume: {problems:?}"
+                );
+            }
         }
     }
 }

@@ -178,14 +178,21 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
-}
-
 /// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
+    save_as_in(folder, name, width, height, pitch, bgra, rows);
+}
+
+fn save_as_in(
+    folder: &std::path::Path,
+    name: &str,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+) {
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     // Filter byte 0 per row, then RGB of every other pixel of every other row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
@@ -340,8 +347,8 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
-pub(crate) fn save_read_back(
+fn save_read_back_to(
+    folder: &std::path::Path,
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -356,16 +363,271 @@ pub(crate) fn save_read_back(
         }
     };
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // SAFETY: the copy finished (`flown <= completed`); the mapping spans the footprint's rows.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        save_as_in(folder, &format!("frame-{frame}"), f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
+    }
+}
+
+struct PendingReadback {
+    frame: u64,
+    flown: u64,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    folder: Option<PathBuf>,
+}
+
+// SAFETY: `ID3D12Resource` is a free-threaded COM object; `buffer` is a
+// dedicated `D3D12_HEAP_TYPE_READBACK` buffer owned exclusively by this job
+// and only mapped/dropped once the GPU reaches `flown`.
+unsafe impl Send for PendingReadback {}
+
+enum CaptureJob {
+    Readback(PendingReadback),
+    #[cfg(test)]
+    Pixels {
+        flown: u64,
+        folder: PathBuf,
+        frame: u64,
+        width: u32,
+        height: u32,
+        pitch: usize,
+        bgra: bool,
+        rows: Vec<u8>,
+    },
+}
+
+impl CaptureJob {
+    fn flown(&self) -> u64 {
+        match self {
+            CaptureJob::Readback(r) => r.flown,
+            #[cfg(test)]
+            CaptureJob::Pixels { flown, .. } => *flown,
+        }
+    }
+
+    fn finish(self) {
+        match self {
+            CaptureJob::Readback(job) => {
+                if let Some(folder) = &job.folder {
+                    save_read_back_to(folder, job.frame, &job.buffer, &job.footprint);
+                }
+                // `job.buffer` drops here, strictly after `flown <= completed`.
+            }
+            #[cfg(test)]
+            CaptureJob::Pixels {
+                folder,
+                frame,
+                width,
+                height,
+                pitch,
+                bgra,
+                rows,
+                ..
+            } => {
+                save_as_in(&folder, &format!("frame-{frame}"), width, height, pitch, bgra, &rows);
+            }
+        }
+    }
+}
+
+struct AsyncCaptureState {
+    queue: std::collections::VecDeque<CaptureJob>,
+    in_flight: usize,
+    completed: u64,
+    shutdown: bool,
+}
+
+struct AsyncCaptureWorker {
+    state: std::sync::Mutex<AsyncCaptureState>,
+    wake: std::sync::Condvar,
+    done: std::sync::Condvar,
+    pending_count: std::sync::atomic::AtomicUsize,
+}
+
+impl AsyncCaptureWorker {
+    fn new(completed_source: fn() -> u64) -> std::sync::Arc<Self> {
+        let worker = std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(AsyncCaptureState {
+                queue: std::collections::VecDeque::new(),
+                in_flight: 0,
+                completed: 0,
+                shutdown: false,
+            }),
+            wake: std::sync::Condvar::new(),
+            done: std::sync::Condvar::new(),
+            pending_count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let bg = std::sync::Arc::clone(&worker);
+        let _ = std::thread::Builder::new()
+            .name("victory-capture".into())
+            .spawn(move || bg.run(completed_source));
+        worker
+    }
+
+    fn enqueue(&self, job: CaptureJob) {
+        self.pending_count
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.in_flight += 1;
+            s.queue.push_back(job);
+        }
+        self.wake.notify_one();
+    }
+
+    fn poll_completed(&self, completed: u64) {
+        if self.pending_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let notify = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if completed > s.completed {
+                s.completed = completed;
+            }
+            s.queue.front().is_some_and(|job| job.flown() <= s.completed)
+        };
+        if notify {
+            self.wake.notify_one();
+        }
+    }
+
+    fn drain(&self, settle: impl FnOnce(), timeout: std::time::Duration) -> bool {
+        if self.pending_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return true;
+        }
+        settle();
+        let deadline = std::time::Instant::now() + timeout;
+        self.wake.notify_all();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while s.in_flight > 0 {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let wait = rem.min(std::time::Duration::from_millis(50));
+            let (guard, _) = self
+                .done
+                .wait_timeout(s, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+            if s.in_flight > 0 {
+                self.wake.notify_all();
+            }
+        }
+        true
+    }
+
+    fn run(&self, completed_source: fn() -> u64) {
+        loop {
+            let job = {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(front) = s.queue.front() {
+                        let flown = front.flown();
+                        if flown == 0 || s.completed >= flown {
+                            break s.queue.pop_front();
+                        }
+                        let live = completed_source();
+                        if live > s.completed {
+                            s.completed = live;
+                        }
+                        if s.completed >= flown {
+                            break s.queue.pop_front();
+                        }
+                        let (guard, _) = self
+                            .wake
+                            .wait_timeout(s, std::time::Duration::from_millis(2))
+                            .unwrap_or_else(|e| e.into_inner());
+                        s = guard;
+                    } else if s.shutdown {
+                        return;
+                    } else {
+                        s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            };
+            if let Some(job) = job {
+                job.finish();
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.in_flight = s.in_flight.saturating_sub(1);
+                self.pending_count
+                    .fetch_sub(1, std::sync::atomic::Ordering::Release);
+                if s.in_flight == 0 {
+                    self.done.notify_all();
+                }
+            }
+        }
+    }
+}
+
+fn async_worker() -> &'static std::sync::Arc<AsyncCaptureWorker> {
+    static WORKER: std::sync::OnceLock<std::sync::Arc<AsyncCaptureWorker>> =
+        std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let w = AsyncCaptureWorker::new(|| crate::host::submissions().1);
+        WORKER_STARTED.store(true, std::sync::atomic::Ordering::Release);
+        w
+    })
+}
+
+/// Enqueues a GPU readback buffer recorded on submission `flown` (`0` if already
+/// finished synchronously) for asynchronous PNG encoding once the fence completes.
+pub(crate) fn enqueue_read_back(
+    frame: u64,
+    flown: u64,
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let folder = folder().cloned();
+    async_worker().enqueue(CaptureJob::Readback(PendingReadback {
+        frame,
+        flown,
+        buffer,
+        footprint,
+        folder,
+    }));
+}
+
+/// Notifies the background capture encoder of the latest completed GPU submission.
+/// Single relaxed atomic load when no captures are pending.
+pub(crate) fn poll_completed(completed: u64) {
+    if let Some(worker) = async_worker_if_started() {
+        worker.poll_completed(completed);
+    }
+}
+
+fn async_worker_if_started() -> Option<&'static std::sync::Arc<AsyncCaptureWorker>> {
+    // Only wake if any capture has been enqueued in this process.
+    if !WORKER_STARTED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(async_worker())
+}
+
+static WORKER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Waits for all in-flight async screenshot readbacks and background PNG writes
+/// to complete before process exit. Zero cost when no captures are pending.
+pub(crate) fn drain() {
+    let Some(worker) = async_worker_if_started() else {
+        return;
+    };
+    let finished = worker.drain(
+        || {
+            crate::host::settle_for_present();
+            let completed = crate::host::submissions().1;
+            worker.poll_completed(completed);
+        },
+        std::time::Duration::from_secs(5),
+    );
+    if !finished {
+        tracing::warn!("timed out waiting for pending async screenshot captures to finish");
     }
 }
 
@@ -883,5 +1145,58 @@ mod tests {
         assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
         // B8G8R8A8 still swaps to RGBA.
         assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
+    }
+
+    #[test]
+    fn async_capture_waits_for_fence_encodes_png_and_drains_cleanly() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FENCE: AtomicU64 = AtomicU64::new(0);
+        FENCE.store(10, Ordering::Release);
+
+        let dir = std::env::temp_dir().join(format!(
+            "victory-capture-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let worker = super::AsyncCaptureWorker::new(|| FENCE.load(Ordering::Acquire));
+        let rows = vec![0x10, 0x20, 0x30, 0xff].repeat(4 * 4);
+        worker.enqueue(super::CaptureJob::Pixels {
+            flown: 15,
+            folder: dir.clone(),
+            frame: 42,
+            width: 4,
+            height: 4,
+            pitch: 16,
+            bgra: false,
+            rows,
+        });
+
+        let png_path = dir.join("frame-42.png");
+        // Fence has not reached 15 yet: worker must not consume or write early.
+        worker.poll_completed(14);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!png_path.exists(), "capture wrote before fence completed");
+
+        // Drain settles the fence to 15 and waits until the PNG is written to disk.
+        let drained = worker.drain(
+            || {
+                FENCE.store(15, Ordering::Release);
+                worker.poll_completed(15);
+            },
+            std::time::Duration::from_secs(2),
+        );
+        assert!(drained, "async capture drain timed out");
+        let bytes = std::fs::read(&png_path).expect("frame-42.png written");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG signature");
+
+        // Clean up worker thread and temp directory.
+        {
+            let mut s = worker.state.lock().unwrap();
+            s.shutdown = true;
+        }
+        worker.wake.notify_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1532,14 +1532,23 @@ fn card_clock_watch(clock: &'static CardClock) {
     }
 }
 
+/// Wall-clock microseconds spent in waitable swapchain latency wait `[0]`
+/// and `swap_chain.Present()` `[1]` since the last `card_clock_line`.
+static PRESENT_WAIT_US: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let [latency_wait, present_call] =
+        [0, 1].map(|i| PRESENT_WAIT_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let present_wait = latency_wait + present_call;
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
+         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; \
+         present_wait_ms {present_wait:.2} (latency {latency_wait:.2}, present {present_call:.2})",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
 }
@@ -2589,6 +2598,12 @@ impl Host {
         unsafe { f.GetCompletedValue() }
     }
 
+    /// Latest GPU-completed value of `DirectQ`'s primary submission fence (`self.fence`).
+    pub(crate) fn direct_fence_completed(&self) -> u64 {
+        // SAFETY: plain D3D12 fence query.
+        unsafe { self.fence.GetCompletedValue() }
+    }
+
     /// Blocks the calling CPU thread until `dxr_fence` reaches at least `target`.
     pub(crate) fn wait_dxr_fence_cpu(&self, target: u64) {
         if target == 0 {
@@ -2746,7 +2761,17 @@ impl Host {
                 unsafe { self.queue.ExecuteCommandLists(&lists[direct_cursor..pre_end]) };
                 direct_cursor = pre_end;
             }
-            let wait_direct = !pre_waited_direct;
+            if batch.writes_normals
+                && let Some(cq) = self.compute_queue.as_ref()
+            {
+                let last_direct = crate::dxr::submitted_direct_fence();
+                if last_direct > 0
+                    && let Err(e) = unsafe { cq.Wait(&self.fence, last_direct) }
+                {
+                    tracing::warn!(error = %e, last_direct, "host: ComputeQ.Wait(&direct_fence) failed");
+                }
+            }
+            let wait_direct = !pre_waited_direct || batch.writes_normals;
             pre_waited_direct = true;
             if let Some(val) = self.submit_dxr_compute(&batch.lists, wait_direct, batch.blocks_direct_shaders) {
                 max_dxr_val = max_dxr_val.max(val);
@@ -3276,10 +3301,35 @@ pub(crate) struct HostList {
     allocator: Mutex<Option<AllocatorLease>>,
     /// Cached `ID3D12GraphicsCommandList1` interface (avoids COM `QueryInterface` per depth-bounds call).
     list1: OnceLock<Option<ID3D12GraphicsCommandList1>>,
+    /// Cached `ID3D12GraphicsCommandList5` interface (avoids COM `QueryInterface` per VRS call).
+    list5: OnceLock<Option<ID3D12GraphicsCommandList5>>,
     /// Cached `ID3D12GraphicsCommandList6` interface (avoids COM `QueryInterface` per `DispatchMesh`).
     list6: OnceLock<Option<ID3D12GraphicsCommandList6>>,
     /// Cached `ID3D12GraphicsCommandList7` interface (for Enhanced Barriers).
     list7: OnceLock<Option<ID3D12GraphicsCommandList7>>,
+    /// Incremented whenever an internal mid-list pass (`pass_plane` / `pass_plane_to_twin`)
+    /// clobbers graphics or compute pipeline/descriptor/target state on `self.list`.
+    clobber_gen: std::sync::atomic::AtomicU64,
+    /// True once at least one non-barrier GPU command (draw, dispatch, copy, clear,
+    /// resolve, query, indirect, or internal pass) has been recorded on `self.list`.
+    has_work: std::sync::atomic::AtomicBool,
+    /// Enhanced Barriers recorded while `!self.has_work`, flushed right before the
+    /// first non-barrier GPU command so barrier-only lists never trigger D3D12 `id=1356`.
+    pending_barriers: Mutex<Vec<PendingEnhancedBarrier>>,
+    /// Active GPU predication on `self.list`, saved/restored around internal passes
+    /// (`pass_plane`, `pass_plane_to_twin`) so predication cannot skip internal syncs.
+    predication: Mutex<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, D3D12_PREDICATION_OP)>>,
+    predication_active: std::sync::atomic::AtomicBool,
+    /// Active Variable Rate Shading state on `self.list`, reset to 1x1 around `pass_plane`
+    /// so coarse VRS cannot corrupt depth-plane texel writes.
+    vrs_state: Mutex<Option<(D3D12_SHADING_RATE, Option<[D3D12_SHADING_RATE_COMBINER; 2]>)>>,
+    vrs_active: std::sync::atomic::AtomicBool,
+    /// Active occlusion query (`OCCLUSION` / `BINARY_OCCLUSION`) on `self.list`,
+    /// paused around internal graphics passes (`pass_plane`) when no guest draw
+    /// has run in it yet so fullscreen depth-plane draws cannot pollute counts.
+    active_occlusion: Mutex<Option<(ID3D12QueryHeap, D3D12_QUERY_TYPE, u32)>>,
+    occlusion_active: std::sync::atomic::AtomicBool,
+    occlusion_has_draw: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -3657,7 +3707,7 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 }
 "#;
 const PLANE_STEPS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+#define RS "DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<uint> twin : register(t0);
 [RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
@@ -3665,7 +3715,7 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 const PLANE_FLOATS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
+#define RS "DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<float> twin : register(t0);
 [RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
@@ -3673,10 +3723,44 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with one or two
-/// passes a frame the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
+/// Views of twins the pass reads/writes, in a heap of ours used as a ring.
+/// Even size so every 2-slot allocation `(slot, slot + 1)` stays contiguous,
+/// sized generously so multi-mip/multi-slice depth syncs cannot overwrite
+/// descriptors still in flight on the GPU across queued frames.
+const PLANE_VIEWS: u32 = 16_384;
+
+/// Compute shader copying a depth plane back into its colour twin (`steps`:
+/// 16-bit integer class steps; `floats`: 32-bit floats), inverse of `PLANE_STEPS`
+/// and `PLANE_FLOATS` (`16777215 = 65535 * 256` makes 16-bit steps exact).
+const PLANE_TO_TWIN_STEPS: &str = r#"
+#define RS "DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE), UAV(u0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))"
+Texture2DArray<float> depth_src : register(t0);
+RWTexture2DArray<uint> twin_dst : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void to_twin(uint3 dtid : SV_DispatchThreadID) {
+    uint w, h, elems;
+    twin_dst.GetDimensions(w, h, elems);
+    if (dtid.x < w && dtid.y < h) {
+        float d = depth_src.Load(int4(int2(dtid.xy), 0, 0));
+        twin_dst[uint3(dtid.xy, 0)] = (uint)round(saturate(d) * 65535.0);
+    }
+}
+"#;
+const PLANE_TO_TWIN_FLOATS: &str = r#"
+#define RS "DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE), UAV(u0, flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE))"
+Texture2DArray<float> depth_src : register(t0);
+RWTexture2DArray<float> twin_dst : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void to_twin(uint3 dtid : SV_DispatchThreadID) {
+    uint w, h, elems;
+    twin_dst.GetDimensions(w, h, elems);
+    if (dtid.x < w && dtid.y < h) {
+        twin_dst[uint3(dtid.xy, 0)] = depth_src.Load(int4(int2(dtid.xy), 0, 0));
+    }
+}
+"#;
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -3688,6 +3772,9 @@ struct PlanePass {
     step: u32,
     next: AtomicU32,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
+    /// Compute pipelines for the reverse direction (depth plane -> colour twin):
+    /// index 0 = float twin, index 1 = 16-bit step twin.
+    to_twin: [OnceLock<Option<PlanePipeline>>; 2],
 }
 
 /// The pass's root signature and pipeline for one kind of twin and one
@@ -3722,6 +3809,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 views,
                 next: AtomicU32::new(0),
                 made: Mutex::default(),
+                to_twin: [OnceLock::new(), OnceLock::new()],
             })
         }
     })
@@ -3844,6 +3932,141 @@ impl PlanePass {
             Ok((root, pipeline))
         }
     }
+
+    /// The compute root signature and pipeline that copies a depth plane into
+    /// its colour twin (`steps`: 16-bit integer steps, else 32-bit float).
+    fn to_twin_pipeline(&self, steps: bool) -> Option<PlanePipeline> {
+        self.to_twin[usize::from(steps)]
+            .get_or_init(|| match Self::make_to_twin(steps) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        steps,
+                        "no compute pipeline to copy a depth plane into its twin"
+                    );
+                    None
+                }
+            })
+            .clone()
+    }
+
+    fn make_to_twin(steps: bool) -> windows::core::Result<PlanePipeline> {
+        use windows::core::s;
+        let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+        let source = if steps {
+            PLANE_TO_TWIN_STEPS
+        } else {
+            PLANE_TO_TWIN_FLOATS
+        };
+        let cs = compile(source, s!("to_twin"), s!("cs_5_1"))?;
+        // SAFETY: the root signature is embedded in the compute shader; `cs` stays live.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &cs[..])?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs.as_ptr().cast(),
+                    BytecodeLength: cs.len(),
+                },
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&desc)?;
+            Ok((root, pipeline))
+        }
+    }
+}
+
+/// Records into `list` the compute pass that copies the depth plane of `depth`
+/// (`NON_PIXEL_SHADER_RESOURCE`) into its colour twin `plane` (`UNORDERED_ACCESS`).
+/// Returns `true` if dispatched, `false` if the host/pipeline was unavailable.
+fn record_plane_to_twin(
+    list: &ID3D12GraphicsCommandList,
+    depth: &ID3D12Resource,
+    plane: &ID3D12Resource,
+) -> bool {
+    let (Some(host), Some(pass)) = (host(), plane_pass()) else {
+        return false;
+    };
+    // SAFETY: live resources.
+    let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
+    let steps = twin.Format.0 == 53;
+    let srv_format = DXGI_FORMAT(match of.Format.0 {
+        44 | 45 => 46, // R24G8_TYPELESS / D24_UNORM_S8_UINT -> R24_UNORM_X8_TYPELESS
+        19 | 20 => 21, // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT -> R32_FLOAT_X8X24_TYPELESS
+        39 | 40 => 41, // R32_TYPELESS / D32_FLOAT -> R32_FLOAT
+        53 | 55 => 56, // R16_TYPELESS / D16_UNORM -> R16_UNORM
+        _ => return false,
+    });
+    let uav_format = DXGI_FORMAT(if steps { 57 } else { 41 });
+    let Some((root, pipeline)) = pass.to_twin_pipeline(steps) else {
+        return false;
+    };
+    for slice in 0..u32::from(of.DepthOrArraySize) {
+        for mip in 0..u32::from(of.MipLevels) {
+            let slot = (pass.next.fetch_add(2, Ordering::Relaxed) & !1) % PLANE_VIEWS;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: srv_format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: mip,
+                        MipLevels: 1,
+                        FirstArraySlice: slice,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: uav_format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        MipSlice: mip,
+                        FirstArraySlice: slice,
+                        ArraySize: 1,
+                        PlaneSlice: 0,
+                    },
+                },
+            };
+            let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
+            let cpu_srv = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: pass.cpu + (slot * pass.step) as usize,
+            };
+            let cpu_uav = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: pass.cpu + ((slot + 1) * pass.step) as usize,
+            };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: pass.gpu + u64::from(slot * pass.step),
+            };
+            // SAFETY: open list, valid contiguous 2-descriptor slot, live resources and PSO.
+            unsafe {
+                host.device.CreateShaderResourceView(depth, Some(&srv), cpu_srv);
+                host.device.CreateUnorderedAccessView(plane, None, Some(&uav), cpu_uav);
+                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pipeline);
+                list.SetComputeRootDescriptorTable(0, gpu);
+                list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            }
+        }
+    }
+    // Synchronize the UAV writes into `plane` before subsequent compute/copy/graphics reads.
+    let uav_barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer valid for this `ResourceBarrier` call.
+                pResource: unsafe { std::mem::transmute_copy(plane) },
+            }),
+        },
+    };
+    // SAFETY: open list and live `plane` texture.
+    unsafe { list.ResourceBarrier(&[uav_barrier]) };
+    true
 }
 
 /// Records into `list` the pass that draws `plane`, the twin of the depth
@@ -3876,7 +4099,7 @@ fn record_plane_pass(
     };
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let slot = (pass.next.fetch_add(2, Ordering::Relaxed) & !1) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -3962,15 +4185,6 @@ fn record_twin_copy(
         (&twin.colour.texture, depth)
     };
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
-    // shortcut: the depth plane's twin is not given the plane (that is a
-    // pass the other way: the plane read by a shader, the twin as its
-    // target). The twin then lacks what draws and clears wrote to the
-    // plane since shaders last wrote the twin. In the title
-    // nothing writes that plane but the twin's pass (its 192 draws against
-    // it only test, run 29), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
-        crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
-    }
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
         unsafe { list.CopyResource(to, from) };
@@ -6228,7 +6442,7 @@ fn stale_under_flights_spans(
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
-/// host as one (`VICTORY_JOIN_PARTS=<n>`; off by default, 1; `VICTORY_JOIN_LISTS`,
+/// host as one (`VICTORY_JOIN_PARTS=<n>`; default `4`; `VICTORY_JOIN_LISTS`,
 /// 48).
 ///
 /// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
@@ -6246,10 +6460,19 @@ pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
 
+pub(crate) fn default_join_parts(env_val: Option<usize>) -> usize {
+    env_val.unwrap_or(4).max(1)
+}
+
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    let (parts, lists) = *MOST.get_or_init(|| {
+        (
+            default_join_parts(of("VICTORY_JOIN_PARTS")),
+            of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1),
+        )
+    });
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
@@ -7424,8 +7647,19 @@ impl Host {
             upload_ring: std::sync::Arc::clone(&self.upload_ring),
             allocator: Mutex::new(allocator),
             list1: OnceLock::new(),
+            list5: OnceLock::new(),
             list6: OnceLock::new(),
             list7: OnceLock::new(),
+            clobber_gen: std::sync::atomic::AtomicU64::new(0),
+            has_work: std::sync::atomic::AtomicBool::new(false),
+            pending_barriers: Mutex::default(),
+            predication: Mutex::default(),
+            predication_active: std::sync::atomic::AtomicBool::new(false),
+            vrs_state: Mutex::default(),
+            vrs_active: std::sync::atomic::AtomicBool::new(false),
+            active_occlusion: Mutex::default(),
+            occlusion_active: std::sync::atomic::AtomicBool::new(false),
+            occlusion_has_draw: std::sync::atomic::AtomicBool::new(false),
             deferred: Mutex::default(),
             scratch: Mutex::default(),
             states: Mutex::default(),
@@ -7474,6 +7708,7 @@ impl Host {
     /// Records that `self.fence` was just signalled to `target` behind submitted
     /// lists, ending any GPU idle stretch without issuing a second `Signal` (`CPU-17`).
     fn card_sent_at(&self, target: u64) {
+        crate::dxr::note_submitted_direct_fence(target);
         let Some(clock) = self.card_clock() else {
             return;
         };
@@ -10277,10 +10512,144 @@ impl Host {
     }
 }
 
+/// Host Variable Rate Shading capabilities queried once via `D3D12_FEATURE_D3D12_OPTIONS6`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VrsCaps {
+    /// `D3D12_VARIABLE_SHADING_RATE_TIER` (`0` = unsupported, `1` = Tier 1, `2` = Tier 2).
+    pub(crate) tier: u32,
+    /// Whether `2x4`, `4x2`, and `4x4` shading rates are supported.
+    pub(crate) additional_rates: bool,
+}
+
+/// Cached host VRS capability summary.
+pub(crate) fn vrs_caps() -> VrsCaps {
+    static CAPS: OnceLock<VrsCaps> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let Some(host) = host() else {
+            return VrsCaps::default();
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: valid feature query struct and exact size.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS6,
+                (&raw mut o).cast(),
+                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS6>() as u32,
+            )
+        };
+        if ok.is_ok() {
+            VrsCaps {
+                tier: o.VariableShadingRateTier.0.max(0) as u32,
+                additional_rates: o.AdditionalShadingRatesSupported.as_bool(),
+            }
+        } else {
+            VrsCaps::default()
+        }
+    })
+}
+
+/// An Enhanced Barrier deferred until the first non-barrier GPU command on a
+/// `HostList` so barrier-only command lists never trigger D3D12 `id=1356`.
+#[derive(Clone)]
+pub(crate) enum PendingEnhancedBarrier {
+    Global {
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+    },
+    Buffer {
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        sync_before: u32,
+        sync_after: u32,
+        access_before: u32,
+        access_after: u32,
+    },
+}
+
+/// Emits a batch of [`PendingEnhancedBarrier`] entries onto `list7`.
+fn emit_pending_enhanced_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    barriers: &[PendingEnhancedBarrier],
+) {
+    let mut globals: Vec<D3D12_GLOBAL_BARRIER> = Vec::new();
+    let mut bufs: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
+    for b in barriers {
+        match b {
+            PendingEnhancedBarrier::Global {
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+            } => {
+                globals.push(D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(*sync_before as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(*sync_after as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(*access_before as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(*access_after as i32),
+                });
+            }
+            PendingEnhancedBarrier::Buffer {
+                shadow,
+                sync_before,
+                sync_after,
+                access_before,
+                access_after,
+            } => {
+                bufs.push(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(*sync_before as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(*sync_after as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(*access_before as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(*access_after as i32),
+                    // SAFETY: borrowed COM pointer; caller kept `shadow` alive on the list.
+                    pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+                    Offset: 0,
+                    Size: u64::MAX,
+                });
+            }
+        }
+    }
+    let mut groups: [std::mem::MaybeUninit<D3D12_BARRIER_GROUP>; 2] =
+        [const { std::mem::MaybeUninit::uninit() }; 2];
+    let mut len = 0usize;
+    if !bufs.is_empty() {
+        groups[len].write(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: bufs.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: bufs.as_ptr(),
+            },
+        });
+        len += 1;
+    }
+    if !globals.is_empty() {
+        groups[len].write(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: globals.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: globals.as_ptr(),
+            },
+        });
+        len += 1;
+    }
+    if len > 0 {
+        // SAFETY: `groups[..len]` are initialized and point to live slices `bufs` / `globals`.
+        unsafe {
+            let slice = std::slice::from_raw_parts(groups.as_ptr().cast(), len);
+            list7.Barrier(slice);
+        }
+    }
+}
+
 impl HostList {
     #[inline]
     pub(crate) fn list1(&self) -> Option<&ID3D12GraphicsCommandList1> {
         self.list1.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn list5(&self) -> Option<&ID3D12GraphicsCommandList5> {
+        self.list5.get_or_init(|| self.list.cast().ok()).as_ref()
     }
 
     #[inline]
@@ -10291,6 +10660,149 @@ impl HostList {
     #[inline]
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
         self.list7.get_or_init(|| self.list.cast().ok()).as_ref()
+    }
+
+    /// Generation counter bumped whenever an internal mid-list pass clobbers
+    /// pipeline/root/heap/target/viewport/scissor/topology state on `self.list`.
+    #[inline]
+    pub(crate) fn clobber_gen(&self) -> u64 {
+        self.clobber_gen.load(Ordering::Relaxed)
+    }
+
+    /// Whether at least one non-barrier GPU command has been recorded on this list.
+    #[inline]
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        self.has_work.load(Ordering::Relaxed)
+    }
+
+    /// Marks that a non-barrier GPU command is about to be recorded on `self.list`,
+    /// flushing any Enhanced Barriers that were deferred before the first GPU work.
+    #[inline]
+    pub(crate) fn note_gpu_work(&self) {
+        if !self.has_work.load(Ordering::Relaxed) {
+            self.note_gpu_work_slow();
+        }
+    }
+
+    #[cold]
+    fn note_gpu_work_slow(&self) {
+        self.has_work.store(true, Ordering::Relaxed);
+        let pending = {
+            let mut guard = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        if let Some(list7) = self.enhanced_barriers() {
+            emit_pending_enhanced_barriers(list7, &pending);
+        }
+    }
+
+    /// Emits Enhanced Barriers immediately when this list already has GPU work,
+    /// or defers them until the first GPU work so barrier-only lists never emit
+    /// Enhanced `Barrier` commands (`id=1356`).
+    pub(crate) fn queue_or_emit_enhanced_barriers(
+        &self,
+        list7: &ID3D12GraphicsCommandList7,
+        barriers: &[PendingEnhancedBarrier],
+    ) {
+        if barriers.is_empty() {
+            return;
+        }
+        if self.has_work.load(Ordering::Relaxed) {
+            emit_pending_enhanced_barriers(list7, barriers);
+            return;
+        }
+        for b in barriers {
+            if let PendingEnhancedBarrier::Buffer { shadow, .. } = b {
+                self.keep_shadow(shadow.clone());
+            }
+        }
+        self.pending_barriers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(barriers);
+    }
+
+    /// Records the active GPU predication state so internal passes (`pass_plane`,
+    /// `pass_plane_to_twin`) can temporarily disable and restore it.
+    pub(crate) fn set_active_predication(
+        &self,
+        state: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, D3D12_PREDICATION_OP)>,
+    ) {
+        let active = state.is_some();
+        *self.predication.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        self.predication_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Records the active Variable Rate Shading state so `pass_plane` can
+    /// temporarily reset to `1x1` and restore it.
+    pub(crate) fn set_active_vrs(
+        &self,
+        rate: D3D12_SHADING_RATE,
+        combiners: Option<[D3D12_SHADING_RATE_COMBINER; 2]>,
+    ) {
+        let active = rate != D3D12_SHADING_RATE_1X1 || combiners.is_some();
+        *self.vrs_state.lock().unwrap_or_else(|e| e.into_inner()) =
+            active.then_some((rate, combiners));
+        self.vrs_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Tracks an active occlusion query (`OCCLUSION` or `BINARY_OCCLUSION`) so
+    /// internal graphics passes (`pass_plane`) do not pollute its sample count.
+    pub(crate) fn note_occlusion_begin(
+        &self,
+        heap: &ID3D12QueryHeap,
+        kind: D3D12_QUERY_TYPE,
+        index: u32,
+    ) {
+        *self
+            .active_occlusion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((heap.clone(), kind, index));
+        self.occlusion_has_draw.store(false, Ordering::Relaxed);
+        self.occlusion_active.store(true, Ordering::Release);
+    }
+
+    /// Clears active occlusion-query tracking when the matching `EndQuery` runs.
+    pub(crate) fn note_occlusion_end(
+        &self,
+        heap: &ID3D12QueryHeap,
+        kind: D3D12_QUERY_TYPE,
+        index: u32,
+    ) {
+        if !self.occlusion_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self
+            .active_occlusion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cur_heap, cur_kind, cur_index)) = guard.as_ref()
+            && cur_heap.as_raw() == heap.as_raw()
+            && *cur_kind == kind
+            && *cur_index == index
+        {
+            *guard = None;
+            self.occlusion_active.store(false, Ordering::Release);
+            self.occlusion_has_draw.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether `self.list` is currently open for command recording.
+    #[inline]
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
+    /// Notes that a guest draw executed on `self.list` while an occlusion query
+    /// may be active, so `with_internal_pass` will not reset accumulated samples.
+    #[inline]
+    pub(crate) fn note_occlusion_draw(&self) {
+        if self.occlusion_active.load(Ordering::Relaxed) {
+            self.occlusion_has_draw.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Returns `ID3D12GraphicsCommandList7` when the host device supports
@@ -10393,6 +10905,20 @@ impl HostList {
 
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
+        // End any dangling active occlusion query before internal close-time passes
+        // (`twins_to_depth`) and `list.Close()`: D3D12 forbids open queries across `Close()`.
+        if self.occlusion_active.swap(false, Ordering::AcqRel) {
+            self.occlusion_has_draw.store(false, Ordering::Relaxed);
+            if let Some((heap, kind, index)) = self
+                .active_occlusion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                // SAFETY: `self.list` is open; ending an unclosed occlusion query before `Close()`.
+                unsafe { self.list.EndQuery(&heap, kind, index) };
+            }
+        }
         self.twins_to_depth();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -10403,11 +10929,29 @@ impl HostList {
         self.card_budget_out();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
+            self.note_gpu_work();
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+            }
+        }
+        // Any Enhanced Barriers still pending at close belong to a list with zero
+        // non-barrier GPU work. Emitting Enhanced Barriers on a work-free list
+        // triggers D3D12 `id=1356`; downgrade to a single legacy UAV(NULL) barrier
+        // to preserve cross-list ordering inside `ExecuteCommandLists` cleanly.
+        let pending = std::mem::take(&mut *self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()));
+        if !pending.is_empty() && !self.has_work.load(Ordering::Relaxed) {
+            let needs_sync = pending.iter().any(|b| match b {
+                PendingEnhancedBarrier::Global { sync_before, sync_after, .. }
+                | PendingEnhancedBarrier::Buffer { sync_before, sync_after, .. } => {
+                    *sync_before != 0 || *sync_after != 0
+                }
+            });
+            if needs_sync {
+                // SAFETY: an open list; a null-resource legacy UAV barrier never triggers `id=1356`.
+                unsafe { self.list.ResourceBarrier(&[crate::indirect::uav_barrier()]) };
             }
         }
         // SAFETY: our list.
@@ -10534,6 +11078,16 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins_writing.store(false, Ordering::Relaxed);
         self.aliases.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.clobber_gen.store(0, Ordering::Relaxed);
+        self.has_work.store(false, Ordering::Relaxed);
+        self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.predication.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.predication_active.store(false, Ordering::Relaxed);
+        *self.vrs_state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.vrs_active.store(false, Ordering::Relaxed);
+        *self.active_occlusion.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.occlusion_active.store(false, Ordering::Relaxed);
+        self.occlusion_has_draw.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if dred_any() {
             self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10603,6 +11157,16 @@ impl HostList {
         self.twins.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         *self.twins_writing.get_mut() = false;
         self.aliases.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.clobber_gen.get_mut() = 0;
+        *self.has_work.get_mut() = false;
+        self.pending_barriers.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.predication.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.predication_active.get_mut() = false;
+        *self.vrs_state.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.vrs_active.get_mut() = false;
+        *self.active_occlusion.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.occlusion_active.get_mut() = false;
+        *self.occlusion_has_draw.get_mut() = false;
         #[cfg(feature = "diagnostics")]
         if dred_any() {
             if let Some(pipelines) = std::sync::Arc::get_mut(&mut self.pipelines) {
@@ -10847,6 +11411,9 @@ impl HostList {
         let Some(twin) = crate::resource::twin(resource) else {
             return false;
         };
+        if colour {
+            twin.note_uav_use();
+        }
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
@@ -10885,18 +11452,13 @@ impl HostList {
         if was != (u.needs, u.behind, u.writing) || copy || colour {
             self.changed_something();
         }
-        // shortcut: the depth plane's twin is not drawn into the plane
-        // here: the pass sets a pipeline and a target of ours, which a list
-        // still recording the title's commands cannot take. This use sees
-        // the plane as it was; the pass runs when the list closes
-        // (`twins_to_depth`). Counted.
-        if copy && !colour && twin.plane.is_some() {
-            u.late = true;
-            crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
-        }
+        let need_mid_plane = copy && !colour && twin.plane.is_some();
         drop(twins);
         if copy {
             self.twin_copy(&depth, &twin, colour);
+            if need_mid_plane {
+                self.pass_plane(&depth, &twin);
+            }
         } else if colour {
             self.settle(&twin.colour, UNORDERED_ACCESS);
         }
@@ -10907,11 +11469,94 @@ impl HostList {
         true
     }
 
+    /// Runs `body` with any active GPU predication (and optionally VRS and an
+    /// un-drawn active occlusion query) temporarily disabled on `self.list`,
+    /// then restores them and bumps `clobber_gen` so `draw::State` restores the
+    /// title's pipeline, roots, heaps, and targets.
+    fn with_internal_pass(&self, clear_vrs: bool, body: impl FnOnce()) {
+        let saved_occlusion = if clear_vrs && self.occlusion_active.load(Ordering::Acquire) {
+            let guard = self
+                .active_occlusion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some((ref heap, kind, index)) = guard {
+                if !self.occlusion_has_draw.load(Ordering::Relaxed) {
+                    // SAFETY: open list; pausing an active occlusion query before an internal
+                    // graphics pass (`pass_plane`). No guest draw has run inside it yet, so
+                    // restarting it after `body()` keeps the internal draw out of the count.
+                    unsafe { self.list.EndQuery(heap, kind, index) };
+                    guard
+                } else {
+                    // D3D12 `BeginQuery` resets the counter to zero, so pausing after a guest
+                    // draw would discard earlier samples and risk false culling.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::debug!(
+                            index,
+                            "internal graphics pass ran inside an occlusion query after a guest draw; leaving query open to avoid wiping prior samples"
+                        );
+                    });
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let saved_pred = if self.predication_active.load(Ordering::Relaxed) {
+            let guard = self.predication.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if guard.is_some() {
+                // SAFETY: open list; temporarily clear predication so internal sync draws/dispatches run unconditionally.
+                unsafe {
+                    self.list
+                        .SetPredication(None, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+                }
+            }
+            guard
+        } else {
+            None
+        };
+        let saved_vrs = if clear_vrs && self.vrs_active.load(Ordering::Relaxed) {
+            let guard = *self.vrs_state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some()
+                && let Some(list5) = self.list5()
+            {
+                // SAFETY: open list; temporarily reset VRS to 1x1 so depth-plane writes are per-texel exact.
+                unsafe { list5.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None) };
+            }
+            guard
+        } else {
+            None
+        };
+        body();
+        if let Some((rate, combiners)) = saved_vrs
+            && let Some(list5) = self.list5()
+        {
+            // SAFETY: open list; restoring validated VRS state.
+            unsafe {
+                list5.RSSetShadingRate(rate, combiners.as_ref().map(|c| c.as_ptr()));
+            }
+        }
+        if let Some((shadow, offset, op)) = saved_pred {
+            // SAFETY: open list; `shadow` is already kept alive on `self`.
+            unsafe {
+                self.list
+                    .SetPredication(Some(&shadow.buffer), offset, op);
+            }
+        }
+        if let Some((heap, kind, index)) = saved_occlusion {
+            // SAFETY: open list; resuming the paused occlusion query for subsequent guest draws.
+            unsafe { self.list.BeginQuery(&heap, kind, index) };
+        }
+        self.clobber_gen.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Records the pass that draws the twin of the depth plane of `depth`
     /// into the plane, if `twin` has one, with the moves to the states the
-    /// pass needs; the twin is left in the unordered access state. Only
-    /// for a list that records nothing of the title's afterwards
-    /// (`record_plane_pass`).
+    /// pass needs; the twin is left in the unordered access state. Safe to
+    /// call mid-list (`clobber_gen` tells `draw::State` to restore graphics state).
     fn pass_plane(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -10921,10 +11566,40 @@ impl HostList {
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let Some(plane) = &twin.plane else { return };
+        self.note_gpu_work();
         self.settle(depth, DEPTH_WRITE);
         self.settle(plane, PIXEL_SHADER_RESOURCE);
-        record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        self.with_internal_pass(true, || {
+            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+        });
         self.settle(plane, UNORDERED_ACCESS);
+    }
+
+    /// Copies the depth plane of `depth` back into `twin.plane` via compute
+    /// shader so UAV passes see prior draws/clears to the depth plane.
+    fn pass_plane_to_twin(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &crate::resource::Twin,
+    ) {
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DENY_SHADER_RESOURCE: u32 = 0x8;
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        let Some(plane) = &twin.plane else { return };
+        if depth.flags() & DENY_SHADER_RESOURCE != 0 {
+            crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.note_gpu_work();
+        self.settle(depth, NON_PIXEL_SHADER_RESOURCE);
+        self.settle(plane, UNORDERED_ACCESS);
+        let mut ran = false;
+        self.with_internal_pass(false, || {
+            ran = record_plane_to_twin(&self.list, &depth.texture, &plane.texture);
+        });
+        if !ran {
+            crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Records the copy of a depth texture into its colour twin (`colour`)
@@ -10939,6 +11614,10 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        self.note_gpu_work();
+        if colour && twin.plane.is_some() {
+            self.pass_plane_to_twin(depth, twin);
+        }
         let (from, to) = if colour {
             (depth, &twin.colour)
         } else {
@@ -11264,6 +11943,27 @@ impl HostList {
                 }
                 for (depth, twin, colour) in &plan.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                    if *colour && let Some(plane) = &twin.plane {
+                        const DENY_SHADER_RESOURCE: u32 = 0x8;
+                        if depth.flags() & DENY_SHADER_RESOURCE != 0 {
+                            crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        // `depth` is in `COPY_SOURCE` here; transition around the compute pass.
+                        list.ResourceBarrier(&[transition(
+                            &depth.texture,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        )]);
+                        if !record_plane_to_twin(list, &depth.texture, &plane.texture) {
+                            crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                        list.ResourceBarrier(&[transition(
+                            &depth.texture,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                    }
                 }
                 for (source, placed, through) in &plan.alias_syncs {
                     crate::texture::record_alias_copy(list, &source.texture, &placed.texture, through);
@@ -11779,6 +12479,7 @@ impl HostList {
         let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
             return;
         };
+        self.note_gpu_work();
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -11835,6 +12536,7 @@ impl HostList {
         let (Some(card), Some(mapped)) = (card, mapped) else {
             return;
         };
+        self.note_gpu_work();
         if let Some(list7) = crate::indirect::enhanced_clamp_list(self) {
             let pre = [crate::indirect::enhanced_buffer_barrier(
                 &card,
@@ -12174,6 +12876,8 @@ impl HostList {
                         && (src as u64).saturating_add(len as u64) > gpu_lo
                     {
                         batch.cpu_reads.push((src, len));
+                        // Demote Mode-2 pieces BEFORE `copy_mapped` reads guest RAM (`R3-D`).
+                        batch.flush_cpu_reads();
                     }
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -12208,6 +12912,7 @@ impl HostList {
                         bytes += len as u64;
                         continue;
                     }
+                    batch.flush_cpu_reads();
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     (started, len)
@@ -12315,6 +13020,7 @@ impl HostList {
                         && (*at as u64).saturating_add(*len as u64) > gpu_lo
                     {
                         batch.cpu_reads.push((*at, *len));
+                        batch.flush_cpu_reads();
                     }
                     let started = std::time::Instant::now();
                     fill();
@@ -12327,10 +13033,7 @@ impl HostList {
             bytes += copied as u64;
         }
         drop(deferred);
-        if !batch.cpu_reads.is_empty() {
-            crate::shadow::note_cpu_reads(&batch.cpu_reads);
-            batch.cpu_reads.clear();
-        }
+        batch.flush_cpu_reads();
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -14416,6 +15119,15 @@ impl Batch {
         }
     }
 
+    /// Demotes any Mode-2 GPU-only shadow ranges about to be read by the CPU
+    /// so `copy_mapped` / `fill()` never reads stale guest bytes (`R3-D`).
+    fn flush_cpu_reads(&mut self) {
+        if !self.cpu_reads.is_empty() {
+            crate::shadow::note_cpu_reads(&self.cpu_reads);
+            self.cpu_reads.clear();
+        }
+    }
+
     /// The fills noted are done.
     fn fill(&mut self) {
         // Below this many the threads cost more than they save.
@@ -14424,6 +15136,7 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
+        self.flush_cpu_reads();
         self.fills_lo = usize::MAX;
         self.fills_hi = 0;
         let started = std::time::Instant::now();
@@ -15490,6 +16203,7 @@ impl Meter {
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
+        crate::dxr::note_present();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         PREP_PHASE_FRAMES.fetch_add(1, Ordering::Relaxed);
@@ -15643,21 +16357,24 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
+            let latency_t = std::time::Instant::now();
             p.present_state.wait_for_latency();
+            PRESENT_WAIT_US[0]
+                .fetch_add(latency_t.elapsed().as_micros() as u64, Ordering::Relaxed);
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
             };
-            // Sent ahead ([`late_free_present`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
-            // its own, one whose last flight has finished or a new one.
+            // Sent ahead ([`late_free_present`]) unless a synchronous caller
+            // (`take_shot` or diagnostics `listed` target dump) needs an
+            // immediate drain. `want_shot` / `capture::wanted` stay async and
+            // encode PNGs on a background thread once their fence completes.
             let take_shot = crate::present::screenshot_pending();
             let want_shot = crate::capture::take_want();
             #[cfg(feature = "diagnostics")]
-            let read_now =
-                take_shot || want_shot || crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let read_now = take_shot || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
-            let read_now = take_shot || want_shot;
+            let read_now = take_shot;
             // In release builds without a pending screenshot, nothing copies
             // from/onto `back` after two-plane compositing, so transition
             // `RENDER_TARGET -> PRESENT` directly. In diagnostics builds,
@@ -15842,17 +16559,20 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                crate::capture::enqueue_read_back(frame, flown, buffer, footprint);
             }
+            crate::capture::poll_completed(FINISHED.load(Ordering::Acquire));
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            #[cfg(feature = "diagnostics")]
             let present_t = std::time::Instant::now();
             p.present_state.present(&p.swap_chain);
+            let present_elapsed = present_t.elapsed();
+            PRESENT_WAIT_US[1]
+                .fetch_add(present_elapsed.as_micros() as u64, Ordering::Relaxed);
             crate::watch::present_reset_hot_watches();
             #[cfg(feature = "diagnostics")]
-            PRESENT_NS.fetch_add(present_t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            PRESENT_NS.fetch_add(present_elapsed.as_nanos() as u64, Ordering::Relaxed);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);

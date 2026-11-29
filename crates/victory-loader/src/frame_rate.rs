@@ -191,11 +191,16 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
             let code = replacement(site.kind, rate);
             let len = code.len();
             let done = (|| {
-                if site.bytes.len() < len || site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+                if base == 0 || site.bytes.len() < len || site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
                     return Patched::Failed("outside the image");
                 }
-                let at = base + site.at;
-                // SAFETY: inside the mapped image (checked above).
+                let Some(at) = base.checked_add(site.at) else {
+                    return Patched::Failed("outside the image");
+                };
+                if !crate::console_insn::is_readable(at, site.bytes.len()) {
+                    return Patched::Failed("not readable in memory");
+                }
+                // SAFETY: inside the mapped, readable image (checked above).
                 let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.bytes.len()) };
                 if there != site.bytes {
                     return Patched::Differs;
@@ -329,6 +334,12 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(place.add(0x200), other.len()), &other[..]);
             let rate: extern "system" fn() -> f32 = std::mem::transmute(place.add(0x300));
             assert_eq!(rate(), 60.0);
+            // Null base and overflow offsets fail cleanly without faulting.
+            assert_eq!(apply(0, 0x10000, 60, &mine[..1]), [Patched::Failed("outside the image")]);
+            assert_eq!(
+                apply(place as usize, usize::MAX, 60, &[Site { at: usize::MAX - 4, kind: Kind::Load, bytes }]),
+                [Patched::Failed("outside the image")]
+            );
             VirtualFree(place.cast(), 0, MEM_RELEASE);
         }
     }

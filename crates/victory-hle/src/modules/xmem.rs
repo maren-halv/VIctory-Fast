@@ -875,7 +875,7 @@ const PAGE: usize = 64 << 10;
 /// Sliding host-VA window chunk size (`16 MiB` = 256 × 64 KiB pages).
 const WINDOW_CHUNK_PAGES: usize = 256;
 /// Default total bytes of cached host-VA sliding windows (`VICTORY_SECTION_WINDOW_MB`).
-const DEFAULT_WINDOW_CACHE_MB: usize = 128;
+const DEFAULT_WINDOW_CACHE_MB: usize = 512;
 
 fn window_cache_max_bytes() -> usize {
     static MAX: LazyLock<usize> = LazyLock::new(|| {
@@ -1942,10 +1942,27 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
     at
 }
 
+/// Splits a contiguous page run `(index, n)` at `WINDOW_CHUNK_PAGES` (16 MiB)
+/// boundaries so each sub-run fits inside a single cached sliding window chunk.
+fn split_window_chunks(mut index: usize, mut n: usize) -> impl Iterator<Item = (usize, usize)> {
+    std::iter::from_fn(move || {
+        if n == 0 {
+            return None;
+        }
+        let room = WINDOW_CHUNK_PAGES - (index % WINDOW_CHUNK_PAGES);
+        let take = n.min(room);
+        let chunk = (index, take);
+        index += take;
+        n -= take;
+        Some(chunk)
+    })
+}
+
 /// Copies `data` into physical pages, from `offset` bytes into the first,
 /// whether or not they are mapped anywhere (DirectStorage destinations).
-/// One view per run of consecutive pages, not one per page: each view
-/// costs a map, a commit and an unmap (which flushes every core's TLB).
+/// Runs straddling 16 MiB sliding-window boundaries are split per chunk so
+/// writes hit the cached sliding window instead of falling back to one-shot
+/// `MapViewOfFile` + `UnmapViewOfFile` kernel TLB shootdowns.
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
@@ -1953,16 +1970,25 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     };
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
-        let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(mut guard) = slice.section.window(slice.index, *n) {
-            guard.bytes_mut()[within..within + k].copy_from_slice(&data[done..done + k]);
-        } else {
-            let Some(mut view) = View::map(slice, *n) else {
-                return false;
-            };
-            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        for (sub_index, sub_n) in split_window_chunks(slice.index, *n) {
+            if done >= data.len() {
+                break;
+            }
+            let k = (sub_n * PAGE - within).min(data.len() - done);
+            if let Some(mut guard) = slice.section.window(sub_index, sub_n) {
+                guard.bytes_mut()[within..within + k].copy_from_slice(&data[done..done + k]);
+            } else {
+                let sub = Slice {
+                    section: slice.section.clone(),
+                    index: sub_index,
+                };
+                let Some(mut view) = View::map(&sub, sub_n) else {
+                    return false;
+                };
+                view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+            }
+            (within, done) = (0, done + k);
         }
-        (within, done) = (0, done + k);
     }
     true
 }
@@ -1994,17 +2020,21 @@ impl PageWindow {
 }
 
 /// A window on bytes `[offset, offset + len)` of `pages` when they are
-/// consecutive pages of one allocation (how titles usually hand them out);
-/// `None` otherwise (pages of several allocations, out of order, or
-/// unknown, or a host failure), which `write_physical` then handles or
-/// reports.
+/// consecutive pages of one allocation inside a single cached sliding window;
+/// `None` otherwise (pages of several allocations, out of order, straddling a
+/// 16 MiB window boundary while sliding windows are active, unknown, or a host
+/// failure), which `write_physical` then handles via chunk-split cached windows.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
     let runs = runs(pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let straddles_chunk = window_cache_max_bytes() > 0
+        && *n > 0
+        && slice.index / WINDOW_CHUNK_PAGES != (slice.index + *n - 1) / WINDOW_CHUNK_PAGES;
     let view = match slice.section.window(slice.index, *n) {
         Some(guard) => Window::Kept(guard, slice.section.clone()),
+        None if straddles_chunk => return None,
         None => Window::Own(View::map(slice, *n)?),
     };
     Some(PageWindow {
@@ -4686,5 +4716,61 @@ mod tests {
         assert!(!phys.holes.contains_key(&(0x1002 * PAGE)));
         assert!(!phys.holes.contains_key(&(0x1004 * PAGE)));
         assert_eq!(phys.holes.get(&(0x1008 * PAGE)), Some(&PAGE));
+    }
+
+    #[test]
+    fn write_physical_splits_runs_across_16mib_window_chunk_boundaries() {
+        assert_eq!(
+            split_window_chunks(254, 5).collect::<Vec<_>>(),
+            vec![(254, 2), (256, 3)]
+        );
+        assert_eq!(
+            split_window_chunks(255, 258).collect::<Vec<_>>(),
+            vec![(255, 1), (256, 256), (512, 1)]
+        );
+        assert_eq!(DEFAULT_WINDOW_CACHE_MB, 512);
+
+        // Allocate a single 20 MiB section (320 pages > WINDOW_CHUNK_PAGES = 256)
+        // and write across the 16 MiB seam using chunk-split cached windows.
+        let sec = allocate_section(WINDOW_CHUNK_PAGES + 4, false).expect("section");
+        let sec_id = sec.id;
+        let pages: Vec<usize> = {
+            let mut table = PAGES.write().unwrap_or_else(|e| e.into_inner());
+            let first = table.next_page;
+            table.next_page += (WINDOW_CHUNK_PAGES + 4) * FRAMES;
+            (0..WINDOW_CHUNK_PAGES + 4)
+                .map(|k| {
+                    let p = first + k * FRAMES;
+                    table.pages.insert(p, Slice { section: sec.clone(), index: k });
+                    p
+                })
+                .collect()
+        };
+        let seam_pages = &pages[WINDOW_CHUNK_PAGES - 2..WINDOW_CHUNK_PAGES + 2];
+        // Straddling a 16 MiB seam returns None from `page_window` so `into_pages`
+        // bounces into chunk-split `write_physical` instead of one-shot `View::map`.
+        if window_cache_max_bytes() > 0 {
+            assert!(page_window(seam_pages, 0, 4 * PAGE).is_none());
+        }
+        let payload: Vec<u8> = (0..3 * PAGE + 123).map(|i| ((i * 13) % 251) as u8).collect();
+        let offset = 777;
+        assert!(write_physical(seam_pages, offset, &payload));
+        if window_cache_max_bytes() > 0 {
+            assert!(window_cache_get(sec_id, 0).is_some(), "chunk 0 cached");
+            assert!(window_cache_get(sec_id, 1).is_some(), "chunk 1 cached");
+        }
+        let seen: Vec<u8> = seam_pages.iter().flat_map(|&p| page_bytes(p)).collect();
+        assert!(seen[..offset].iter().all(|&b| b == 0));
+        assert_eq!(seen[offset..offset + payload.len()], payload);
+        assert!(seen[offset + payload.len()..].iter().all(|&b| b == 0));
+
+        // Cleanup synthetic pages and section.
+        {
+            let mut table = PAGES.write().unwrap_or_else(|e| e.into_inner());
+            for &p in &pages {
+                table.pages.remove(&p);
+            }
+        }
+        drop(sec);
     }
 }

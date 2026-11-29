@@ -13,7 +13,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
+use victory_formats::texture::{Dimension, Error, Layout, PipeConfig, Swizzle, Texture, TextureDesc};
+use victory_gpu::console::{self, Console};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -134,6 +135,13 @@ pub extern "system" fn XGCreateTextureComputer(
     S_OK
 }
 
+fn pipe_config() -> PipeConfig {
+    match console::current() {
+        Console::SeriesX => PipeConfig::SERIES_X,
+        Console::SeriesS => PipeConfig::SERIES_S,
+    }
+}
+
 fn texture(desc: &ResourceDesc) -> Option<Texture> {
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
@@ -147,16 +155,19 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
-    let texture = Texture::new(&TextureDesc {
-        dimension,
-        width: u32::try_from(desc.width).ok()?,
-        height: desc.height,
-        depth_or_array: u32::from(desc.depth_or_array),
-        mips: u32::from(desc.mips),
-        format: desc.format,
-        samples: desc.samples.max(1),
-        swizzle,
-    })
+    let texture = Texture::with_pipe_config(
+        &TextureDesc {
+            dimension,
+            width: u32::try_from(desc.width).ok()?,
+            height: desc.height,
+            depth_or_array: u32::from(desc.depth_or_array),
+            mips: u32::from(desc.mips),
+            format: desc.format,
+            samples: desc.samples.max(1),
+            swizzle,
+        },
+        pipe_config(),
+    )
     .ok()?;
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
@@ -351,9 +362,16 @@ fn copy_args(
     let l = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
     let m = l.mips.get(mip as usize)?;
-    let bytes = m.width as usize * l.desc.element_bytes as usize;
+    let bytes = (m.width as usize).checked_mul(l.desc.element_bytes as usize)?;
     let depths = l.subresource_depth(mip) as usize;
-    let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
+    let slice_bytes = (m.height as usize)
+        .checked_sub(1)?
+        .checked_mul(row as usize)?
+        .checked_add(bytes)?;
+    let linear = depths
+        .checked_sub(1)?
+        .checked_mul(depth as usize)?
+        .checked_add(slice_bytes)?;
     Some(CopyArgs {
         layout: l,
         mip,
@@ -413,7 +431,7 @@ extern "system" fn copy_from(
     linear: *mut u8,
     plane: u32,
     subresource: u32,
-    _sample: u32,
+    sample: u32,
     tiled: *const u8,
     row: u32,
     depth: u32,
@@ -435,9 +453,9 @@ extern "system" fn copy_from(
     };
     let r = a
         .layout
-        .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
+        .detile_sample(tiled, a.mip, a.slice, sample, linear, row as usize, depth as usize);
     if r.is_err() {
-        tracing::warn!(?r, desc = ?c.desc, subresource, "copy out of a texture failed");
+        tracing::warn!(?r, desc = ?c.desc, subresource, sample, "copy out of a texture failed");
     }
     result(r)
 }
@@ -481,7 +499,7 @@ extern "system" fn tiling(
     if l.alignment != TILE {
         return E_FAIL;
     }
-    if l.thick {
+    if l.thick && l.slices > 1 {
         return E_NOTIMPL;
     }
     let standard = l.first_tail_mip;
@@ -538,6 +556,29 @@ extern "system" fn tiling(
     S_OK
 }
 
+extern "system" fn resource_size(this: This) -> u64 {
+    computer(this).texture.size
+}
+
+extern "system" fn resource_alignment(this: This) -> u64 {
+    computer(this).texture.alignment
+}
+
+extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
+    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
+        return 0;
+    };
+    let Some(m) = p.layout.mips.get(mip as usize) else {
+        return 0;
+    };
+    let rel = match m.tail {
+        None => m.offset,
+        Some(_) if p.layout.thick => 0,
+        Some(t) => u64::from(t.offset),
+    };
+    p.offset + rel
+}
+
 /// Slot 0x30 `(plane, mip, x, y, z or slice, sample, bit position)`: an
 /// element's byte offset from the texture's start. The title reads
 /// texels of a 128x4 `4KB_S` texture on the CPU through it (title+0x5151c90);
@@ -549,7 +590,7 @@ extern "system" fn element_offset(
     x: u64,
     y: u32,
     z: u32,
-    _sample: u32,
+    sample: u32,
     bit: *mut u32,
 ) -> u64 {
     if !bit.is_null() {
@@ -560,17 +601,16 @@ extern "system" fn element_offset(
         return 0;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
-    match p.layout.offset(mip, x, y, z) {
+    match p.layout.offset_sample(mip, x, y, z, sample) {
         Ok(at) => p.offset + at,
         Err(e) => {
-            tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
+            tracing::warn!(?e, mip, x, y, z, sample, "texel outside its texture");
             0
         }
     }
 }
 
-/// Slots the title does not call: size, alignment, offsets, coordinates,
-/// view descriptor, tiled-resource query.
+/// Slots the title does not call: coordinates, view descriptor, tiled-resource query.
 extern "system" fn unused(this: This) -> HRESULT {
     tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
     E_NOTIMPL
@@ -582,19 +622,19 @@ struct Vtable([*const (); 13]);
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
-    add_ref as *const (),   // 0x00
-    release as *const (),   // 0x08
-    layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
-    element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
-    copy_into as *const (), // 0x40
-    copy_from as *const (), // 0x48
-    tiling as *const (),    // 0x50
-    unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    add_ref as *const (),            // 0x00
+    release as *const (),            // 0x08
+    layout as *const (),             // 0x10
+    resource_size as *const (),      // 0x18 size
+    resource_alignment as *const (), // 0x20 alignment
+    mip_offset as *const (),         // 0x28 mip offset
+    element_offset as *const (),     // 0x30
+    unused as *const (),             // 0x38 element coordinate
+    copy_into as *const (),          // 0x40
+    copy_from as *const (),          // 0x48
+    tiling as *const (),             // 0x50
+    unused as *const (),             // 0x58 view descriptor
+    unused as *const (),             // 0x60 tiled resource?
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -780,5 +820,91 @@ mod tests {
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         assert!(module().exports.len() == 2);
+    }
+
+    #[test]
+    fn xor_and_msaa_computers_round_trip_and_query_vtable() {
+        type SizeFn = extern "system" fn(This) -> u64;
+        type MipOffFn = extern "system" fn(This, u32, u32) -> u64;
+        type OffsetFn = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        type IntoFn = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        type FromFn =
+            extern "system" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
+
+        // 256x256 R32_FLOAT render target in SW_64KB_R_X (0x11b) with full mip chain.
+        let c = create(&desc(256, 256, 0, 41, 0x11b));
+        let get_size: SizeFn = slot(c, 3);
+        let get_align: SizeFn = slot(c, 4);
+        let get_mip_off: MipOffFn = slot(c, 5);
+        let get_elem_off: OffsetFn = slot(c, 6);
+        let into: IntoFn = slot(c, 8);
+        let from: FromFn = slot(c, 9);
+
+        let size = get_size(c);
+        assert_eq!(get_align(c), 65536);
+        assert!(size >= 256 * 256 * 4);
+        // 128x128 block: tail holds mips 2..8 at 0, mip 1 at 64 KiB, mip 0 at 128 KiB.
+        assert_eq!(get_mip_off(c, 0, 1), 65536);
+        assert_eq!(get_mip_off(c, 0, 0), 131072);
+        let mut tiled = vec![0u8; size as usize];
+        for mip in 0..9u32 {
+            let side = (256u32 >> mip).max(1);
+            let row = side * 4;
+            let src: Vec<u8> = (0..row * side).map(|i| (i.wrapping_mul(13) ^ mip) as u8).collect();
+            assert_eq!(into(c, tiled.as_mut_ptr(), 0, mip, src.as_ptr(), row, 0), S_OK);
+            let mut back = vec![0u8; src.len()];
+            assert_eq!(from(c, back.as_mut_ptr(), 0, mip, 0, tiled.as_ptr(), row, 0), S_OK);
+            assert_eq!(back, src, "SW_64KB_R_X mip {mip}");
+        }
+        let off = get_elem_off(c, 0, 0, 13, 27, 0, 0, std::ptr::null_mut());
+        assert_eq!(off, 131072 + 0x3374);
+        assert_eq!(release(c), 0);
+
+        // Depth-stencil (D32_FLOAT_S8X24_UINT = format 20) in SW_64KB_Z_X (0x118): both planes.
+        let mut ds = desc(64, 64, 1, 20, 0x118);
+        ds.flags = ALLOW_DEPTH_STENCIL;
+        let c = create(&ds);
+        let mut tiled = vec![0u8; get_size(c) as usize];
+        for (plane, bpe) in [(0u32, 4u32), (1u32, 1u32)] {
+            let row = 64 * bpe;
+            let src: Vec<u8> = (0..row * 64).map(|i| (i + plane * 17) as u8).collect();
+            let mut back = vec![0u8; src.len()];
+            assert_eq!(into(c, tiled.as_mut_ptr(), plane, 0, src.as_ptr(), row, 0), S_OK);
+            assert_eq!(from(c, back.as_mut_ptr(), plane, 0, 0, tiled.as_ptr(), row, 0), S_OK);
+            assert_eq!(back, src, "DS plane {plane}");
+        }
+        assert_eq!(release(c), 0);
+
+        // 4x MSAA SW_64KB_R_X: every sample gets a distinct element offset and round-trips via copy_from.
+        let mut msaa = desc(32, 32, 1, 41, 0x11b);
+        msaa.samples = 4;
+        let c = create(&msaa);
+        let mut offs = Vec::new();
+        for s in 0..4u32 {
+            offs.push(get_elem_off(c, 0, 0, 5, 7, 0, s, std::ptr::null_mut()));
+        }
+        offs.sort();
+        offs.dedup();
+        assert_eq!(offs.len(), 4);
+        // Write each sample via layout.tile_sample and read back via XG copy_from(sample).
+        let mut tiled = vec![0u8; get_size(c) as usize];
+        let mut expected = Vec::new();
+        for s in 0..4u32 {
+            let linear: Vec<u8> = (0..32 * 32 * 4).map(|i| ((i * 3) as u8).wrapping_add(s as u8 * 41)).collect();
+            computer(c).texture.planes[0]
+                .layout
+                .tile_sample(&mut tiled, 0, 0, s, &linear, 32 * 4, 0)
+                .unwrap();
+            expected.push(linear);
+        }
+        for (s, want) in expected.iter().enumerate() {
+            let mut got = vec![0u8; want.len()];
+            assert_eq!(
+                from(c, got.as_mut_ptr(), 0, 0, s as u32, tiled.as_ptr(), 32 * 4, 0),
+                S_OK
+            );
+            assert_eq!(&got, want, "4x MSAA sample {s}");
+        }
+        assert_eq!(release(c), 0);
     }
 }
