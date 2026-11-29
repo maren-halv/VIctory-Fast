@@ -26,8 +26,14 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
     $settings.VICTORY_LEGACY_MUL_PLAIN = '1'
 }
-if ($RayTracing -or $NativeRT) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($NativeRT) { $settings.VICTORY_NATIVE_RT = '1' }
+if ($NativeRT) {
+    $settings.VICTORY_NATIVE_RT = '1'
+    $settings.VICTORY_BVH_BUILDER = '0'
+    $settings.VICTORY_AMBIENT = '0'
+} elseif ($RayTracing) {
+    $settings.VICTORY_BVH_BUILDER = '1'
+    $settings.VICTORY_AMBIENT = '0'
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"

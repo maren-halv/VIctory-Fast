@@ -514,6 +514,9 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether the emitted DXIL uses SM 6.6 Raytracing Tier 1.1 (`SFI0` bit `0x10_0000`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) has_rt11: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -622,6 +625,14 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<(Translated, Vec<u8>), String> {
+    translate_with_mode(container, None)
+}
+
+#[cfg(windows)]
+fn translate_with_mode(
+    container: &[u8],
+    native_rt_override: Option<bool>,
+) -> Result<(Translated, Vec<u8>), String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -630,7 +641,19 @@ fn translate(container: &[u8]) -> Result<(Translated, Vec<u8>), String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let (host, dxil_cache_path) = crate::shader_cache::host_shader_with_path(container)?;
+    let (host, dxil_cache_path) = match native_rt_override {
+        None => crate::shader_cache::host_shader_with_path(container)?,
+        Some(on) => {
+            let hash = blake3::hash(container).to_hex()[..16].to_owned();
+            let s = victory_shader::emit::with_shader_id(&hash, || {
+                victory_shader::emit::with_native_rt_override(on, || {
+                    victory_shader::emit::translate(container)
+                })
+            })
+            .map_err(|e| e.to_string())?;
+            (s, None)
+        }
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -649,6 +672,14 @@ fn translate(container: &[u8]) -> Result<(Translated, Vec<u8>), String> {
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     let dxil = host.dxil;
+    #[cfg(feature = "diagnostics")]
+    let has_rt11 = Container::parse(&dxil)
+        .ok()
+        .and_then(|dc| {
+            let b = dc.part(FourCC::SFI0)?.data.get(..8)?;
+            Some(u64::from_le_bytes(b.try_into().unwrap()))
+        })
+        .is_some_and(|f| (f & 0x10_0000) != 0);
     let meta = HostMeta {
         user_data: host.user_data,
         static_samplers: host.static_samplers,
@@ -666,10 +697,48 @@ fn translate(container: &[u8]) -> Result<(Translated, Vec<u8>), String> {
             tables,
             stores,
             stores_by_address,
+            #[cfg(feature = "diagnostics")]
+            has_rt11,
             picks: Default::default(),
         },
         dxil,
     ))
+}
+
+/// Builds (and caches in RAM) the non-lifted SW-BVH twin `HostPipeline` for a
+/// compute shader, used by `VICTORY_NATIVE_RT_DIFF` to compare SW-BVH and
+/// Native DXR outputs in the exact same frame.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn sw_twin_pipeline(shader: &Shader) -> Option<Arc<host::HostPipeline>> {
+    static TWINS: Mutex<Option<HashMap<[u8; 32], Option<Arc<host::HostPipeline>>>>> = Mutex::new(None);
+    {
+        let guard = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref().and_then(|m| m.get(&shader.full_hash)) {
+            return cached.clone();
+        }
+    }
+    let built = (|| {
+        let container = shader.container_bytes()?;
+        let (translated, dxil) = translate_with_mode(&container, Some(false)).ok()?;
+        let slot = OnceLock::new();
+        let _ = slot.set(Some(Box::new(translated)));
+        let sw_shader = Arc::new(Shader {
+            stage: shader.stage,
+            hash: shader.hash,
+            full_hash: shader.full_hash,
+            size: shader.size,
+            flags: shader.flags,
+            container: ContainerBacking::Inline(Vec::new()),
+            ambient: None,
+            translated: slot,
+        });
+        host::HostPipeline::new_with_dxil(&[sw_shader], None, vec![dxil]).map(Arc::new)
+    })();
+    let mut guard = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(shader.full_hash, built.clone());
+    built
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder

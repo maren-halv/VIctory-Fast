@@ -504,7 +504,7 @@ impl<B: Clone> Pool<B> {
 
     /// Counts `(active_blocks, sparse_blocks, sparse_free_bytes)` for non-empty
     /// blocks whose occupancy is strictly below `max_occupancy_pct`%.
-    #[cfg(any(feature = "diagnostics", test))]
+    #[cfg(test)]
     fn sparse_stats(&self, max_occupancy_pct: u64) -> (usize, usize, u64) {
         let mut active = 0usize;
         let mut sparse = 0usize;
@@ -565,6 +565,83 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// and fragmented holes inside partially occupied blocks).
 pub(crate) fn empty_block_bytes() -> u64 {
     EMPTY_TEXTURE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Cached trapped free-hole bytes inside partially occupied texture blocks
+/// (updated each `block_stats()` snapshot during residency sweeps).
+static INTERNAL_FREE_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn internal_free_bytes() -> u64 {
+    INTERNAL_FREE_TEXTURE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Packs `(class, block)` into a non-zero `u32` tag (`0` means standalone/committed).
+#[inline]
+pub(crate) fn encode_pool_tag(class: u8, block: usize) -> u32 {
+    if block > 0x00FF_FFFF {
+        return 0;
+    }
+    ((u32::from(class) + 1) << 24) | (block as u32)
+}
+
+/// Snapshot of per-block occupancy across all three texture pool size classes,
+/// used by `resource::let_go_idle` to drain sparsest heaps to 0% instead of
+/// punching random holes across dense heaps.
+pub(crate) struct PoolBlockStats {
+    occ_pct: [Vec<u8>; 3],
+    pub(crate) total_block_bytes: u64,
+    pub(crate) internal_free_bytes: u64,
+}
+
+impl PoolBlockStats {
+    /// Returns occupancy percent (`0..=100`) for a `pool_tag` (`0` = standalone -> `0`).
+    #[inline]
+    pub(crate) fn occ_pct(&self, tag: u32) -> u8 {
+        if tag == 0 {
+            return 0;
+        }
+        let class = ((tag >> 24) as usize).saturating_sub(1);
+        let block = (tag & 0x00FF_FFFF) as usize;
+        self.occ_pct
+            .get(class)
+            .and_then(|v| v.get(block))
+            .copied()
+            .unwrap_or(100)
+    }
+}
+
+/// Snapshots per-block occupancy and trapped internal free holes across all
+/// three texture pools (~5 us; called once per sweep tick / telemetry window).
+pub(crate) fn block_stats() -> PoolBlockStats {
+    let mut occ_pct = [Vec::new(), Vec::new(), Vec::new()];
+    let mut total_block_bytes = 0u64;
+    let mut internal_free_bytes = 0u64;
+    for (ci, class_pool) in TEXTURES.iter().enumerate() {
+        let pool = lock(class_pool);
+        let bsz = pool.block_size;
+        let mut v = Vec::with_capacity(pool.blocks.len());
+        for slot in &pool.blocks {
+            if let Some(b) = slot {
+                total_block_bytes = total_block_bytes.saturating_add(bsz);
+                let free = b.free.free_bytes();
+                let used = bsz.saturating_sub(free);
+                if used > 0 {
+                    internal_free_bytes = internal_free_bytes.saturating_add(free);
+                }
+                let pct = ((u128::from(used) * 100) / u128::from(bsz.max(1))).min(100) as u8;
+                v.push(pct);
+            } else {
+                v.push(0);
+            }
+        }
+        occ_pct[ci] = v;
+    }
+    INTERNAL_FREE_TEXTURE_BYTES.store(internal_free_bytes, Ordering::Relaxed);
+    PoolBlockStats {
+        occ_pct,
+        total_block_bytes,
+        internal_free_bytes,
+    }
 }
 
 /// Bytes of the texture blocks no texture holds (gross: empty blocks + resting
@@ -881,7 +958,7 @@ pub(crate) unsafe fn texture(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
+) -> Option<(ID3D12Resource, u32)> {
     if !on() {
         return None;
     }
@@ -968,7 +1045,7 @@ pub(crate) unsafe fn texture(
                     )
                 });
             }
-            Some(made)
+            Some((made, encode_pool_tag(piece.class, piece.block)))
         }
         _ => {
             let tag = safe_reclaim_tag(2);
@@ -1286,7 +1363,8 @@ mod tests {
             ..Default::default()
         };
         // SAFETY: a valid description.
-        let Some(t) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        let Some((t, tag)) = (unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }) else { return };
+        assert_ne!(tag, 0, "pooled texture must return a non-zero pool tag");
         assert_eq!(crate::host::references(&t), 1, "what the texture holds is no reference to it");
         let resting = || TEXTURES.iter().map(|p| lock(p).resting.len()).sum::<usize>();
         let before = resting();

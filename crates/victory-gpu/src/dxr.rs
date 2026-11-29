@@ -652,6 +652,11 @@ pub(crate) enum DxrOp {
         dest_va: u64,
         size_bytes: u64,
     },
+    /// Pre-maps guest VA ranges `(va, size_bytes, writable)` into `memory.rs` before a
+    /// `Rehydrate` compute dispatch is recorded so `LeafRehydration` sees all pages and arenas.
+    PremapMemory {
+        ranges: Vec<(u64, u64, bool)>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2262,6 +2267,20 @@ impl HashDirtyTracker {
     }
 }
 
+const XBOX_COMPRESSED_INDEX_FORMAT: u32 = 53; // DXGI_FORMAT_R16_TYPELESS
+
+fn read_xbox_ib_header(ib_va: u64) -> Option<(u32, u32, u64)> {
+    let mut hdr = [0u8; 12];
+    if !safe_read_guest_bytes(ib_va, &mut hdr) {
+        return None;
+    }
+    let hdr0 = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
+    let hdr1 = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
+    let hdr2 = u32::from_le_bytes(hdr[8..12].try_into().ok()?);
+    let sig = ((u64::from(hdr0) << 32) | u64::from(hdr1)) ^ u64::from(hdr2).rotate_left(17);
+    Some((hdr0, hdr1, sig))
+}
+
 struct DxrState {
     slabs: TieredSlabAllocator,
     /// Open-addressed CPU mirror of `(guest_blas_va >> 8 -> (host_blas_va, normals_geom_off, epoch_slot_plus1))`.
@@ -2619,6 +2638,8 @@ impl DxrState {
     }
 
     fn insert_blas_hash(&mut self, guest_va: u64, host_va: u64, normals_geom_off: u32) {
+        #[cfg(feature = "diagnostics")]
+        diag_blas_hist(None, Some((guest_va, "in_blas_hash")));
         let slot = self.get_or_alloc_blas_slot(guest_va);
         let slot_plus1 = if slot != u32::MAX { slot + 1 } else { 0 };
         insert_blas_hash_in(
@@ -2748,9 +2769,9 @@ impl DxrState {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn ensure_patch_stats(&mut self, host: &Host) -> Option<(ID3D12Resource, u64)> {
         if self.patch_stats.is_none() {
-            let (buf, ptr) = host.shared_buffer(64)?;
-            // SAFETY: fresh mapped 64-byte buffer.
-            unsafe { std::ptr::write_bytes(ptr, 0, 64) };
+            let (buf, ptr) = host.shared_buffer(128)?;
+            // SAFETY: fresh mapped 128-byte buffer.
+            unsafe { std::ptr::write_bytes(ptr, 0, 128) };
             // SAFETY: live buffer.
             let gpu = unsafe { buf.GetGPUVirtualAddress() };
             name(&buf, || "victory dxr patch stats".into());
@@ -2999,6 +3020,8 @@ pub(crate) fn evict_range(start: u64, len: u64) {
         for key in dead_keys {
             if let Some(old) = map.remove(&key) {
                 if old.kind == AsKind::Blas {
+                    #[cfg(feature = "diagnostics")]
+                    diag_blas_hist(None, Some((key, "evict_unmap")));
                     state.remove_blas_hash(key);
                 } else {
                     state.note_tlas_va_changed(key);
@@ -3084,10 +3107,20 @@ fn sweep_unreachable_blases_in(
         cur_frame.saturating_sub(BLAS_GC_UNREACHABLE_FRAMES)
     };
     state.last_gc_frame = cur_frame;
+    // Still-mapped dynamic (`ALLOW_UPDATE`) BLASes get a 30-second grace window at 120 FPS
+    // (3,600 frames) so temporary cutscene camera cuts never evict active objects, while
+    // dead dynamic BLASes from finished scenes still reclaim cleanly. Static/compacted BLASes
+    // (`is_static` or `SlabTier::StaticCompacted`) are never timeout-evicted.
+    const BLAS_GC_MAPPED_IDLE_FRAMES: u64 = 3_600;
+    let mapped_cutoff = cur_frame.saturating_sub(BLAS_GC_MAPPED_IDLE_FRAMES);
     let dead_keys: Vec<u64> = map
         .iter()
         .filter_map(|(&k, e)| {
-            if e.kind != AsKind::Blas || !e.built || e.is_static {
+            if e.kind != AsKind::Blas
+                || !e.built
+                || e.is_static
+                || e.slice.tier == SlabTier::StaticCompacted
+            {
                 return None;
             }
             // When sweeping via GPU liveness, only evict BLASes tracked by a valid dense slot
@@ -3095,12 +3128,21 @@ fn sweep_unreachable_blases_in(
             if use_gpu_liveness && !state.blas_key_to_slot.contains_key(&k) {
                 return None;
             }
-            (e.last_seen_frame.load(Ordering::Relaxed) < cutoff).then_some(k)
+            let last_seen = e.last_seen_frame.load(Ordering::Relaxed);
+            if last_seen >= cutoff {
+                return None;
+            }
+            if cfg!(not(test)) && crate::texture::committed(k as *const u8, 1) && last_seen >= mapped_cutoff {
+                return None;
+            }
+            Some(k)
         })
         .collect();
     let evicted = dead_keys.len();
     for key in dead_keys {
         if let Some(old) = map.remove(&key) {
+            #[cfg(feature = "diagnostics")]
+            diag_blas_hist(None, Some((key, "evict_gc")));
             state.remove_blas_hash(key);
             state.retire_as(&old);
         }
@@ -3160,6 +3202,20 @@ const STAT_UPG_NON_OPAQUE: usize = 8;
 const STAT_COMPACTED: usize = 9;
 const STAT_BLAS_REFITS: usize = 10;
 
+#[cfg(feature = "diagnostics")]
+fn diag_blas_hist(query: Option<u64>, set: Option<(u64, &'static str)>) -> Option<&'static str> {
+    static HIST: OnceLock<Mutex<HashMap<u64, &'static str>>> = OnceLock::new();
+    let m = HIST.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, v)) = set {
+        if g.len() < 200_000 {
+            g.insert(k, v);
+        }
+        return None;
+    }
+    query.and_then(|k| g.get(&k).copied())
+}
+
 /// Logs native DXR statistics periodically alongside the host frame-rate line.
 pub(crate) fn log_stats(frames: f64) {
     if !enabled() || frames <= 0.0 {
@@ -3179,13 +3235,13 @@ pub(crate) fn log_stats(frames: f64) {
         refits,
     ] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|i| STATS[i].swap(0, Ordering::Relaxed));
     let total_as = as_map().read().unwrap_or_else(|e| e.into_inner()).len();
-    let (patched, missing, nulls, cull_disable, cull_masked, cd_mask, ss_mask, slab_total, slab_free) = {
+    let (patched, missing, nulls, cull_disable, cull_masked, cd_mask, ss_mask, slab_total, slab_free, miss_samples) = {
         let guard = DXR_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let (slab_total, slab_free) = guard.as_ref().map_or((0, 0), |s| s.slabs.stats());
-        let (p, m, n, cd, cm, cdm, ssm) =
+        let (p, m, n, cd, cm, cdm, ssm, samples) =
             if let Some((_, ptr, _)) = guard.as_ref().and_then(|s| s.patch_stats.as_ref()) {
                 let base = *ptr as *mut u32;
-                // SAFETY: mapped 64-byte shared buffer written by GPU atomics (8 × u32 = 32 bytes).
+                // SAFETY: mapped 128-byte shared buffer written by GPU atomics (8 u32s + 4×u64 missing samples).
                 unsafe {
                     let p = base.add(0).read_volatile();
                     let m = base.add(1).read_volatile();
@@ -3194,16 +3250,52 @@ pub(crate) fn log_stats(frames: f64) {
                     let cm = base.add(5).read_volatile();
                     let cdm = base.add(6).read_volatile() & 0xFF;
                     let ssm = base.add(7).read_volatile() & 0xFF;
+                    let mut samples = [0u64; 4];
+                    for s_i in 0..4 {
+                        let lo = base.add(8 + s_i * 2).read_volatile();
+                        let hi = base.add(8 + s_i * 2 + 1).read_volatile();
+                        samples[s_i] = u64::from(lo) | (u64::from(hi) << 32);
+                        base.add(8 + s_i * 2).write_volatile(0);
+                        base.add(8 + s_i * 2 + 1).write_volatile(0);
+                    }
                     for k in 0..8 {
                         base.add(k).write_volatile(0);
                     }
-                    (u64::from(p), u64::from(m), u64::from(n), u64::from(cd), u64::from(cm), cdm, ssm)
+                    (u64::from(p), u64::from(m), u64::from(n), u64::from(cd), u64::from(cm), cdm, ssm, samples)
                 }
             } else {
-                (0, 0, 0, 0, 0, 0, 0)
+                (0, 0, 0, 0, 0, 0, 0, [0u64; 4])
             };
-        (p, m, n, cd, cm, cdm, ssm, slab_total, slab_free)
+        (p, m, n, cd, cm, cdm, ssm, slab_total, slab_free, samples)
     };
+    #[cfg(feature = "diagnostics")]
+    if missing > 0 {
+        static LOGGED_MISS: AtomicU64 = AtomicU64::new(0);
+        if LOGGED_MISS.fetch_add(1, Ordering::Relaxed) < 12 {
+            let map = as_map().read().unwrap_or_else(|e| e.into_inner());
+            let mut desc = String::new();
+            for va in miss_samples {
+                if va == 0 { continue; }
+                let key = va & !0xFF;
+                let in_map = map.contains_key(&key);
+                let hist = diag_blas_hist(Some(key), None).unwrap_or("never_seen");
+                let mut hdr = [0u8; 16];
+                let ok = safe_read_guest_bytes(va, &mut hdr);
+                let w0 = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let w2 = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let w3 = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+                desc.push_str(&format!(
+                    " [va={va:#x} in_map={in_map} hist={hist} readable={ok} hdr={w0:#x},{w1:#x},{w2:#x},{w3:#x}]"
+                ));
+            }
+            if !desc.is_empty() {
+                tracing::info!("dxr_missing_blas_samples (missing={missing}):{desc}");
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = miss_samples;
     if cull_disable > 0 {
         CULL_TELEMETRY[0].fetch_add(cull_disable, Ordering::Relaxed);
     }
@@ -3591,7 +3683,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 if (found) {
                     InterlockedAdd(g_stats[0], 1u);
                 } else {
-                    InterlockedAdd(g_stats[1], 1u);
+                    uint prev_miss;
+                    InterlockedAdd(g_stats[1], 1u, prev_miss);
+                    if (prev_miss < 4u) {
+                        stats.Store2(32u + prev_miss * 8u, uint2(blas_lo, blas_hi));
+                    }
                 }
             }
         } else if (enable_stats != 0u) {
@@ -4187,12 +4283,32 @@ void main(uint3 id : SV_DispatchThreadID) {
         out_nodes.Store4(n_dst + 48u, w3);
     }
 
+    // Defense-in-depth: never emit triangles from corrupt/uninitialized leaf nodes
+    // (absurd geom_idx/prim_idx or non-finite / giant vertices) that could cast giant false shadows.
+    float3 fv0 = asfloat(verts[0]);
+    float3 fv1 = asfloat(verts[1]);
+    float3 fv2 = asfloat(verts[2]);
+    bool bad_node = (w3.x >> 8u) >= 2048u || w3.y >= 524288u
+        || any(isnan(fv0)) || any(isinf(fv0)) || any(abs(fv0) > 1e5f)
+        || any(isnan(fv1)) || any(isinf(fv1)) || any(abs(fv1) > 1e5f)
+        || any(isnan(fv2)) || any(isinf(fv2)) || any(abs(fv2) > 1e5f);
+    if (bad_node) {
+        write_nan_tri(dst0);
+        write_nan_tri(dst1);
+        return;
+    }
+
     // Triangle 0: TRIANGLE_VERTICES[0] = [0, 1, 2] -> nibbles 0x210
     write_tri(dst0, verts, 0x210u, dw15 & 0xFFu);
 
     // Triangle 1 (present whenever dw[14] / prim1 != 0xFFFFFFFF): [1, 3, 2] -> nibbles 0x231
-    if (dw14 != 0xFFFFFFFFu) {
-        write_tri(dst1, verts, 0x231u, (dw15 >> 8u) & 0xFFu);
+    if (dw14 != 0xFFFFFFFFu && dw14 < 524288u) {
+        float3 fv3 = asfloat(verts[3]);
+        if (any(isnan(fv3)) || any(isinf(fv3)) || any(abs(fv3) > 1e5f)) {
+            write_nan_tri(dst1);
+        } else {
+            write_tri(dst1, verts, 0x231u, (dw15 >> 8u) & 0xFFu);
+        }
     } else {
         write_nan_tri(dst1);
     }
@@ -4383,6 +4499,8 @@ pub fn enqueue_build_batched(cmd_list: *const c_void, num_descs: u32, descs: *co
                 postbuild,
             },
             1 => {
+                #[cfg(feature = "diagnostics")]
+                diag_blas_hist(None, Some((desc.dest_va & !0xFF, "enqueued_build")));
                 let geometries = copy_guest_geometries(&desc.inputs);
                 DxrOp::BuildBlas {
                     dest_va: desc.dest_va,
@@ -4403,6 +4521,8 @@ pub fn enqueue_copy(cmd_list: *const c_void, dest_va: u64, source_va: u64, mode:
     if !enabled() || cmd_list.is_null() || dest_va == 0 || source_va == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    diag_blas_hist(None, Some((dest_va & !0xFF, "enqueued_copy_dst")));
     crate::list::queue_dxr_op(
         cmd_list as This,
         DxrOp::CopyAs {
@@ -4411,6 +4531,98 @@ pub fn enqueue_copy(cmd_list: *const c_void, dest_va: u64, source_va: u64, mode:
             mode,
         },
     );
+}
+
+/// Pre-maps all guest VA ranges (`dest`, `src`, and geometry `vb`/`ib`/`xf`) for a
+/// `RehydrateRaytracingAccelerationStructureBatched2X` batch **before** `XboxBvhBuilder`
+/// records `LeafRehydration` dispatches onto `cmd_list`, so `LeafRehydration` binds the
+/// updated arena count (`USER_MEMORY_BASE[1]`) and never hits unmapped/read-only pages.
+pub fn premap_rehydrate_batched(
+    cmd_list: *const c_void,
+    num_descs: u32,
+    descs: *const GuestBuildAsDesc,
+    sizes: *const u64,
+) {
+    if cmd_list.is_null() || descs.is_null() || num_descs == 0 {
+        return;
+    }
+    // SAFETY: caller passes `num_descs` descriptors (and optional `sizes` array).
+    let slice = unsafe { std::slice::from_raw_parts(descs, num_descs as usize) };
+    let size_slice = if sizes.is_null() {
+        None
+    } else {
+        // SAFETY: parallel array of `num_descs` byte lengths.
+        Some(unsafe { std::slice::from_raw_parts(sizes, num_descs as usize) })
+    };
+    let mut ranges: Vec<(u64, u64, bool)> = Vec::new();
+    for (i, desc) in slice.iter().enumerate() {
+        if desc.dest_va == 0 {
+            continue;
+        }
+        let raw_arg = size_slice.map_or(0, |s| s[i]);
+        let probed_dest = probe_packed_bvh_size(desc.dest_va);
+        let probed_src = (desc.source_va != 0)
+            .then(|| probe_packed_bvh_size(desc.source_va))
+            .flatten();
+        let arg_size = (128..=MAX_PACKED_BVH_BYTES).contains(&raw_arg).then_some(raw_arg);
+        let size_bytes = probed_dest.or(probed_src).or(arg_size).unwrap_or(256 << 10);
+        let key = desc.dest_va & !0xFF;
+        if key != 0 {
+            ranges.push((key, size_bytes, true));
+        }
+        if desc.source_va != 0 && (desc.source_va & !0xFF) != key {
+            ranges.push((desc.source_va & !0xFF, size_bytes, false));
+        }
+        for g in copy_guest_geometries(&desc.inputs) {
+            if let GeometryKind::Triangles {
+                transform3x4,
+                index_format,
+                index_count,
+                vertex_count,
+                index_buffer,
+                vertex_buffer_va,
+                vertex_buffer_stride,
+                ..
+            } = g.kind
+            {
+                if vertex_buffer_va != 0 && vertex_count > 0 {
+                    let stride = (vertex_buffer_stride & 0x7FFF).max(8);
+                    let vb_len = u64::from(vertex_count).saturating_mul(stride).min(16 << 20);
+                    if vb_len > 0 {
+                        ranges.push((vertex_buffer_va, vb_len, false));
+                    }
+                }
+                if index_buffer != 0 && index_count > 0 {
+                    let pc_ifmt = crate::resource::pc_format(index_format);
+                    let ib_len = if pc_ifmt == XBOX_COMPRESSED_INDEX_FORMAT {
+                        if let Some((hdr0, hdr1, _)) = read_xbox_ib_header(index_buffer) {
+                            let nc = u64::from(hdr0 & 0x1_FFFF);
+                            let tt = u64::from(hdr1).max(u64::from(index_count / 3));
+                            (12u64)
+                                .saturating_add(nc.saturating_mul(16))
+                                .saturating_add(tt.saturating_mul(4))
+                                .saturating_add(u64::from(vertex_count.max(index_count)).saturating_mul(2))
+                                .min(16 << 20)
+                        } else {
+                            u64::from(index_count).saturating_mul(4).min(16 << 20)
+                        }
+                    } else {
+                        let elem = if pc_ifmt == DXGI_FORMAT_R16_UINT.0 as u32 { 2u64 } else { 4u64 };
+                        u64::from(index_count).saturating_mul(elem).min(16 << 20)
+                    };
+                    if ib_len > 0 {
+                        ranges.push((index_buffer, ib_len, false));
+                    }
+                }
+                if transform3x4 != 0 {
+                    ranges.push((transform3x4, 48, false));
+                }
+            }
+        }
+    }
+    if !ranges.is_empty() {
+        crate::list::queue_dxr_op(cmd_list as This, DxrOp::PremapMemory { ranges });
+    }
 }
 
 /// Queues static BLAS extraction + DXR build for a batch of rehydrated console BVH4s from
@@ -4432,7 +4644,6 @@ pub fn enqueue_rehydrate_batched(
         // SAFETY: parallel array of `num_descs` byte lengths.
         Some(unsafe { std::slice::from_raw_parts(sizes, num_descs as usize) })
     };
-    static LOGGED: AtomicU64 = AtomicU64::new(0);
     for (i, desc) in slice.iter().enumerate() {
         if desc.dest_va == 0 {
             continue;
@@ -4446,22 +4657,6 @@ pub fn enqueue_rehydrate_batched(
         // either byte sizes or GPU VAs/flags; never trust values outside `(128..=64 MiB)`.
         let arg_size = (128..=MAX_PACKED_BVH_BYTES).contains(&raw_arg).then_some(raw_arg);
         let size_bytes = probed_dest.or(probed_src).or(arg_size).unwrap_or(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
-            tracing::info!(
-                dest = format_args!("{:#x}", desc.dest_va),
-                src = format_args!("{:#x}", desc.source_va),
-                raw_arg = format_args!("{:#x}", raw_arg),
-                probed_dest = ?probed_dest,
-                probed_src = ?probed_src,
-                size_bytes,
-                in_kind = desc.inputs.kind,
-                in_flags = format_args!("{:#x}", desc.inputs.flags),
-                in_num_descs = desc.inputs.num_descs,
-                in_layout = desc.inputs.descs_layout,
-                in_ptr = format_args!("{:#x}", desc.inputs.ptr_or_va),
-                "dxr: rehydrate static BLAS sample"
-            );
-        }
         crate::list::queue_dxr_op(
             cmd_list as This,
             DxrOp::ExtractStaticBlas {
@@ -4815,6 +5010,11 @@ pub(crate) fn prepare_list_op(list: &HostList, op: &DxrOp) {
                 crate::memory::premap_range(list, key, map_bytes);
             }
         }
+        DxrOp::PremapMemory { ranges } => {
+            for &(va, len, writable) in ranges {
+                crate::memory::premap_range_with_write(list, va, len, writable);
+            }
+        }
     }
 }
 
@@ -5042,7 +5242,9 @@ pub(crate) fn record_submission(
                     DxrOp::BuildBlas { postbuild, .. } | DxrOp::BuildTlas { postbuild, .. } => {
                         !postbuild.is_empty()
                     }
-                    DxrOp::CopyAs { .. } | DxrOp::ExtractStaticBlas { .. } => false,
+                    DxrOp::CopyAs { .. }
+                    | DxrOp::ExtractStaticBlas { .. }
+                    | DxrOp::PremapMemory { .. } => false,
                 });
                 sub.async_batches.push(DxrAsyncBatch {
                     after_run: Some(i),
@@ -7135,6 +7337,7 @@ fn record_ops(
                     DxrOp::CopyAs { .. } => "dxr [copy_as]",
                     DxrOp::ExtractStaticBlas { .. } => "dxr [extract_static_blas]",
                     DxrOp::BuildTlas { .. } => "dxr [build_tlas]",
+                    DxrOp::PremapMemory { .. } => "dxr [premap]",
                 };
                 #[cfg(feature = "diagnostics")]
                 let op_start = timing.as_ref().and_then(|(h, _)| sub.stamp(&list, h));
@@ -7244,6 +7447,7 @@ fn record_ops(
                                 did_op = true;
                             }
                         }
+                        DxrOp::PremapMemory { .. } => {}
                         DxrOp::BuildBlas { .. } | DxrOp::BuildTlas { .. } => unreachable!(),
                     }
                 }
@@ -7880,14 +8084,14 @@ unsafe fn record_build_blas_batch(
                         } else {
                             (0, 0, 0)
                         };
-                        let pc_idx_fmt = crate::resource::pc_format(index_format);
                         let (ib_gpu, ic, idx_fmt) = if index_buffer != 0 && index_count >= 3 && vc > 0 {
+                            let aligned_ic = index_count - (index_count % 3);
+                            let pc_idx_fmt = crate::resource::pc_format(index_format);
                             let elem = match DXGI_FORMAT(pc_idx_fmt as i32) {
                                 DXGI_FORMAT_R16_UINT => Some(2u64),
                                 DXGI_FORMAT_R32_UINT => Some(4u64),
                                 _ => None,
                             };
-                            let aligned_ic = index_count - (index_count % 3);
                             if let Some(elem) = elem {
                                 let len = u64::from(aligned_ic).saturating_mul(elem);
                                 match crate::shadow::find(index_buffer, len) {
@@ -8198,13 +8402,17 @@ unsafe fn record_build_blas_batch(
                             STATS[STAT_SKIPPED].fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        const RAW_ALLOW_UPDATE: u32 =
+                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+                        let is_static_compaction = (item.raw_flags & ALLOW_COMPACTION) != 0
+                            && (item.raw_flags & RAW_ALLOW_UPDATE) == 0;
                         let generation = state.bump_gen();
                         let allocated = if let Some(existing) = map.get_mut(&item.key)
                             && existing.kind == AsKind::Blas
                             && existing.slice.tier == SlabTier::TransientDynamicTlas
                             && existing.slice.size >= result_bytes
                         {
-                            existing.is_static = false;
+                            existing.is_static = is_static_compaction;
                             existing.flags = flags;
                             existing.num_instances = 0;
                             existing.built = true;
@@ -8228,7 +8436,7 @@ unsafe fn record_build_blas_batch(
                                 gpu_va,
                                 mirror_tlas: None,
                                 kind: AsKind::Blas,
-                                is_static: false,
+                                is_static: is_static_compaction,
                                 flags,
                                 num_instances: 0,
                                 built: true,
@@ -8346,7 +8554,7 @@ unsafe fn record_build_blas_batch(
                 }
                 state.insert_blas_hash(item.key, host_dst_va, ng_off);
 
-                let translated_pb = translate_postbuild(sub, item.postbuild);
+                let translated_pb = translate_postbuild(sub, item.postbuild, false);
                 let aligned_scratch = scratch_need.max(AS_ALIGN).next_multiple_of(AS_ALIGN);
                 max_scratch = max_scratch.max(aligned_scratch);
                 sum_scratch = sum_scratch.saturating_add(aligned_scratch);
@@ -8790,13 +8998,14 @@ unsafe fn record_copy_as(
             cur.normals_data_len = 0;
         }
     }
+    let dst_is_static = src.is_static || !is_clone;
     let Some(dst) = (if dst_key == src_key {
         allocate_fresh_as(
             host,
             state,
             dst_key,
             src.kind,
-            src.is_static,
+            dst_is_static,
             dst_tier,
             dst_size,
             dst_flags,
@@ -8811,7 +9020,7 @@ unsafe fn record_copy_as(
             state,
             dst_key,
             src.kind,
-            src.is_static,
+            dst_is_static,
             dst_tier,
             dst_size,
             dst_flags,
@@ -8865,6 +9074,8 @@ unsafe fn record_copy_as(
                 old_src.normals_data_len = 0;
             }
             if old_src.kind == AsKind::Blas {
+                #[cfg(feature = "diagnostics")]
+                diag_blas_hist(None, Some((src_key, "copy_src_removed")));
                 state.remove_blas_hash(src_key);
             }
             state.retire_as(&old_src);
@@ -8919,6 +9130,8 @@ unsafe fn record_extract_static_blas(
     use_compute: bool,
 ) -> bool {
     let key = dest_va & !0xFF;
+    #[cfg(feature = "diagnostics")]
+    diag_blas_hist(None, Some((key, "extract_static_entered")));
     if key == 0 {
         STATS[STAT_SKIPPED].fetch_add(1, Ordering::Relaxed);
         return false;
@@ -9457,7 +9670,7 @@ unsafe fn record_build_tlas_batch(
             let tlas_count = if mirror_dest_gpu_va.is_some() { 2u64 } else { 1u64 };
             max_scratch = max_scratch.max(scratch_need);
             sum_scratch = sum_scratch.saturating_add(scratch_need.saturating_mul(tlas_count));
-            let host_postbuild = translate_postbuild(sub, postbuild).descs;
+            let host_postbuild = translate_postbuild(sub, postbuild, true).descs;
             prepared.push(PreparedTlas {
                 dest_gpu_va: host_dst.gpu_va,
                 mirror_dest_gpu_va,
@@ -9750,7 +9963,7 @@ fn append_or_reuse_compacted_postbuild(
     true
 }
 
-fn translate_postbuild(sub: &mut DxrSubmission, postbuild: &[PostbuildSpec]) -> TranslatedPostbuild {
+fn translate_postbuild(sub: &mut DxrSubmission, postbuild: &[PostbuildSpec], _is_tlas: bool) -> TranslatedPostbuild {
     if !suppress_builder() || postbuild.is_empty() {
         return TranslatedPostbuild {
             descs: Vec::new(),
@@ -11700,6 +11913,50 @@ mod tests {
         assert!(map.contains_key(&static_key), "static BLAS must NEVER be timeout-evicted");
         assert!(map.contains_key(&dyn_recent_key), "recent dynamic BLAS must survive");
         assert!(!map.contains_key(&dyn_stale_key), "stale dynamic BLAS must be swept");
+
+        // Compacted BLASes in `SlabTier::StaticCompacted` must also survive GC even if `is_static=false`.
+        let compacted_key = 0x2_0004_0000u64;
+        let (cmp_buf, cmp_slice, cmp_va) = state
+            .slabs
+            .alloc(host, SlabTier::StaticCompacted, 4096)
+            .expect("alloc compacted BLAS slice");
+        state.insert_blas_hash(compacted_key, cmp_va, 0);
+        let slot_cmp = *state.blas_key_to_slot.get(&compacted_key).expect("dense slot");
+        map.insert(
+            compacted_key,
+            HostAs {
+                buffer: cmp_buf,
+                slice: cmp_slice,
+                gpu_va: cmp_va,
+                mirror_tlas: None,
+                kind: AsKind::Blas,
+                is_static: false,
+                flags: 0,
+                num_instances: 0,
+                built: true,
+                generation: 4,
+                topo_hash: 0,
+                update_scratch_bytes: 0,
+                consecutive_refits: 0,
+                compacted_size: 4096,
+                last_seen_frame: AtomicU64::new(10),
+                geom_va_hash: 0,
+                last_built_source_epoch: 0,
+                normals_geom_off: 0,
+                normals_geom_len: 0,
+                normals_data_off: 0,
+                normals_data_len: 0,
+            },
+        );
+        let mut gpu_frames2 = vec![0u32; BLAS_EPOCH_SLOTS];
+        gpu_frames2[slot_cmp as usize] = 10;
+        merge_gpu_blas_epochs_in(&mut state, &map, 2000, &gpu_frames2);
+        // At frame 2000, `dyn_recent_key` (last_seen=500) is swept (1), while `compacted_key`
+        // (`SlabTier::StaticCompacted`, last_seen=10) and `static_key` MUST survive.
+        assert_eq!(sweep_unreachable_blases_in(&mut state, &mut map, 2000), 1);
+        assert!(map.contains_key(&compacted_key), "StaticCompacted BLAS must NEVER be timeout-evicted");
+        assert!(map.contains_key(&static_key), "static BLAS must NEVER be timeout-evicted");
+        assert!(!map.contains_key(&dyn_recent_key), "stale dynamic BLAS must be swept at frame 2000");
     }
 
     #[test]

@@ -645,6 +645,23 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        Self::new_inner(shaders, g, None)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn new_with_dxil(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        stage_dxils: Vec<Vec<u8>>,
+    ) -> Option<HostPipeline> {
+        Self::new_inner(shaders, g, Some(stage_dxils))
+    }
+
+    fn new_inner(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        provided_dxils: Option<Vec<Vec<u8>>>,
+    ) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -682,11 +699,19 @@ impl HostPipeline {
         // Transiently materialize `.dxil` bytecode for each stage; dropped
         // immediately when `HostPipeline::new` returns so zero `.dxil` bytes
         // stay resident in RAM.
-        let mut stage_dxils: Vec<Vec<u8>> = Vec::with_capacity(stages.len());
-        for (s, _) in &stages {
-            let (_, dxil) = s.translate_with_dxil()?;
-            stage_dxils.push(dxil);
-        }
+        let stage_dxils: Vec<Vec<u8>> = if let Some(dxils) = provided_dxils {
+            if dxils.len() != stages.len() {
+                return None;
+            }
+            dxils
+        } else {
+            let mut out = Vec::with_capacity(stages.len());
+            for (s, _) in &stages {
+                let (_, dxil) = s.translate_with_dxil()?;
+                out.push(dxil);
+            }
+            out
+        };
         let host = host()?;
 
         let aniso_point_mip_supported = aniso_point_mip_supported(&host.device);

@@ -532,6 +532,21 @@ pub fn native_rt_matches(hash_hex: &str) -> bool {
 thread_local! {
     static CURRENT_SHADER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     static CURRENT_NATIVE_RT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NATIVE_RT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Temporarily overrides `native_rt()` on the current thread for diagnostic
+/// SW-BVH vs. Native DXR dual-translation diffing (`VICTORY_NATIVE_RT_DIFF`).
+pub fn with_native_rt_override<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NATIVE_RT_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = NATIVE_RT_OVERRIDE.with(|cell| cell.replace(Some(on)));
+    let _guard = Guard(prev);
+    f()
 }
 
 /// Tags translations run inside `f` with an external shader identifier (e.g.
@@ -565,6 +580,9 @@ fn with_native_rt_active<T>(active: bool, f: impl FnOnce() -> T) -> T {
 }
 
 fn native_rt_selected(digest: &[u8; 16]) -> bool {
+    if let Some(ov) = NATIVE_RT_OVERRIDE.with(std::cell::Cell::get) {
+        return ov;
+    }
     if !native_rt() {
         return false;
     }

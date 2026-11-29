@@ -102,17 +102,23 @@ pub(crate) fn limited_host_ram() -> bool {
 }
 
 const AMPLE_COMMIT: u64 = 6 * GIB;
+const PLENTY_COMMIT: u64 = 12 * GIB;
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     let commit_tight = if was { commit < 6 * GIB } else { commit <= 4 * GIB };
     if commit_tight {
         return true;
     }
-    // On 32 GiB hosts with ample pagefile commit headroom (>= 6 GiB), Windows
-    // Standby cache routinely holds `ullAvailPhys` around 2-4 GiB; only engage
-    // physical pressure when free physical RAM drops dangerously low (<= 1.5 GiB)
-    // and allow recovering once it eases back to >= 2.5 GiB.
-    if commit >= AMPLE_COMMIT {
+    // With >= 12 GiB of pagefile commit headroom, Windows Standby cache
+    // routinely holds `ullAvailPhys` around 1-2 GiB during world streaming
+    // without real RAM contention; only throttle prefetch below 512 MiB free.
+    if commit >= PLENTY_COMMIT {
+        if was {
+            physical < 1024 * MIB
+        } else {
+            physical <= 512 * MIB
+        }
+    } else if commit >= AMPLE_COMMIT {
         if was {
             physical < 2560 * MIB
         } else {
@@ -641,5 +647,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn plenty_commit_ignores_standby_physical_dip() {
+        assert!(!next_pressure(false, 1_150 << 20, 50_000 << 20));
+        assert!(next_pressure(false, 400 << 20, 50_000 << 20));
+        assert!(!next_pressure(true, 1_100 << 20, 50_000 << 20));
     }
 }

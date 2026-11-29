@@ -86,6 +86,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod rt_diff;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

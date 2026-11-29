@@ -387,6 +387,12 @@ extern "system" fn rehydrate_batched_2x(
     // software BVH builder is active: `memory.rs` uploads packed BVH4 pages
     // to GPU arenas while `XboxBvhBuilder.dll` unpacks them in place before
     // `dxr.rs` extracts triangles. Skip only when RT is completely off.
+    // Pre-map all `Rehydrate` dest + geometry (`vb`/`ib`/`xf`) pages into `memory.rs`
+    // BEFORE `XboxBvhBuilder` records `LeafRehydration` so the compute dispatch binds
+    // the updated arena count (`USER_MEMORY_BASE[1]`) and never hits unmapped/read-only pages.
+    if !dxr::skip_builder_rt_off() {
+        dxr::premap_rehydrate_batched(cmd_list, num_descs, descs, sizes);
+    }
     let hr = dispatch_rehydrate_batched_2x(
         dxr::skip_builder_rt_off(),
         real_exports().and_then(|r| r.rehydrate_batched_2x),

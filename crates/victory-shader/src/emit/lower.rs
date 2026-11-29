@@ -5415,14 +5415,130 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
-    /// For an access through such a root view: the raw view of the host copy
-    /// and the byte in it of the view's byte `off` (signed: an offset below
-    /// the address stays below it). [`Lower::handle`] gives the same view for
-    /// the rest of the instruction. None for any other source. Goes on in
-    /// another block.
-    /// shortcut: an access of several dwords is taken not to cross the end
-    /// of a host copy (the builder's records lie on their size).
-    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+    /// Loads `n` consecutive dwords (`1..=4`) from title memory at 40-bit `(lo, hi)`.
+    /// Fast path issues one wide load; when the access straddles a 64 KiB page boundary
+    /// in a spilled builder shader, a branchless lookup of `page + 1` (falling back to
+    /// the always-empty last directory entry when not crossing, so `createHandleFromHeap`
+    /// stays unconditional and uniform) merges the spilled dwords from the next page.
+    fn memory_load_dwords(&mut self, lo: V, hi: V, guard: Option<V>, n: u8) -> Vec<V> {
+        use super::shader::{MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_MEMORY, USER_MEMORY_BASE};
+        let (h, byte) = self.memory(lo, hi, guard, false);
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let iu = self.s.m.undef(i32t);
+        let align = self.s.m.i32(4);
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let mut vals = Vec::with_capacity(usize::from(n));
+        for k in 0..n {
+            let x = self.s.m.extract(c, r, u32::from(k));
+            vals.push(self.as_int(x));
+        }
+        if n <= 1 || !crate::spill::is_spilled(self.x.native) {
+            return vals;
+        }
+        let k64k = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(c, Bin::And, lo, k64k);
+        let limit = self.s.m.i32(0x10000 - u32::from(n) * 4);
+        let mut crosses = self.s.m.cmp(c, pred::IUGT, within, limit);
+        if let Some(g) = guard {
+            crosses = self.s.m.bin(c, Bin::And, crosses, g);
+        }
+        let (k16, k8, k3, one, zero) = (
+            self.s.m.i32(16),
+            self.s.m.i32(0xFF),
+            self.s.m.i32(3),
+            self.s.m.i32(1),
+            self.s.m.i32(0),
+        );
+        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
+        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let high = self.s.m.bin(c, Bin::Shl, high, k16);
+        let page = self.s.m.bin(c, Bin::Or, low, high);
+        let next_page = self.s.m.bin(c, Bin::Add, page, one);
+        let last = self.s.m.i32(MEMORY_PAGES - 1);
+        let next_page = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[next_page, last]);
+        self.s.m.tag(next_page, Tag::Clamp);
+        let lookup_page = self.s.m.select(c, crosses, next_page, last);
+        let at = self.s.m.bin(c, Bin::Shl, lookup_page, k3);
+        let directory = self.s.root_srv_handle(SLOT_MEMORY);
+        let both = self.s.m.i8(3);
+        let entry = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[directory, at, iu, both, align],
+        );
+        let (copy_f, start_f) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
+        let (number, start) = (self.as_int(copy_f), self.as_int(start_f));
+        let ro_mask = self.s.m.i32(!MEMORY_READ_ONLY);
+        let copy = self.s.m.bin(c, Bin::And, number, ro_mask);
+        let count = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 1);
+        let in_range = self.s.m.cmp(c, pred::IULE, copy, count);
+        let copy = self.s.m.select(c, in_range, copy, zero);
+        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let slot = self.s.m.bin(c, Bin::Add, base, copy);
+        let h_next = self
+            .s
+            .heap_handle(c, slot, false, true, (11 | 0x1000 | 0x4000, 0));
+        let mask_next = self.s.m.i8((1u8 << (n - 1)) - 1);
+        let rn = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[h_next, start, iu, mask_next, align],
+        );
+        let mut p1 = Vec::with_capacity(usize::from(n - 1));
+        for j in 0..(n - 1) {
+            let x = self.s.m.extract(c, rn, u32::from(j));
+            p1.push(self.as_int(x));
+        }
+        match n {
+            2 => {
+                vals[1] = self.s.m.select(c, crosses, p1[0], vals[1]);
+            }
+            3 => {
+                let k_fffc = self.s.m.i32(0xFFFC);
+                let ge_fffc = self.s.m.cmp(c, pred::IUGE, within, k_fffc);
+                let v1 = self.s.m.select(c, ge_fffc, p1[0], vals[1]);
+                let v2 = self.s.m.select(c, ge_fffc, p1[1], p1[0]);
+                vals[1] = self.s.m.select(c, crosses, v1, vals[1]);
+                vals[2] = self.s.m.select(c, crosses, v2, vals[2]);
+            }
+            _ => {
+                let k_fff8 = self.s.m.i32(0xFFF8);
+                let k_fffc = self.s.m.i32(0xFFFC);
+                let ge_fff8 = self.s.m.cmp(c, pred::IUGE, within, k_fff8);
+                let ge_fffc = self.s.m.cmp(c, pred::IUGE, within, k_fffc);
+                let v1 = self.s.m.select(c, ge_fffc, p1[0], vals[1]);
+                let v2_lo = self.s.m.select(c, ge_fff8, p1[0], vals[2]);
+                let v2 = self.s.m.select(c, ge_fffc, p1[1], v2_lo);
+                let v3_lo = self.s.m.select(c, ge_fff8, p1[1], p1[0]);
+                let v3 = self.s.m.select(c, ge_fffc, p1[2], v3_lo);
+                vals[1] = self.s.m.select(c, crosses, v1, vals[1]);
+                vals[2] = self.s.m.select(c, crosses, v2, vals[2]);
+                vals[3] = self.s.m.select(c, crosses, v3, vals[3]);
+            }
+        }
+        vals
+    }
+
+    /// Computes the bounds-checked 40-bit title address `(lo, hi)` for a root view
+    /// access at signed byte offset `off`, or `None` if `src` is not a spilled root view.
+    fn root_memory_addr(&mut self, src: &Source, off: V) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -5445,6 +5561,16 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
+        Some((sum, hi))
+    }
+
+    /// For an access through such a root view: the raw view of the host copy
+    /// and the byte in it of the view's byte `off` (signed: an offset below
+    /// the address stays below it). [`Lower::handle`] gives the same view for
+    /// the rest of the instruction. None for any other source. Goes on in
+    /// another block.
+    fn root_memory(&mut self, src: &Source, off: V, guard: Option<V>, store: bool) -> Option<(V, V)> {
+        let (sum, hi) = self.root_memory_addr(src, off)?;
         let (h, byte) = self.memory(sum, hi, guard, store);
         self.root_copy = Some(h);
         Some((h, byte))
@@ -5495,21 +5621,9 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+            let vals = self.memory_load_dwords(lo, hi, guard, n);
+            for (k, x) in vals.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
@@ -15781,6 +15895,25 @@ impl<'a> Lower<'a> {
                 }
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
+            }
+            if !store
+                && atomic.is_none()
+                && narrow.is_none()
+                && format.is_none()
+                && !typed
+                && !d16
+                && count > 1
+                && count <= 4
+                && let Some((sum, hi)) = self.root_memory_addr(src, off)
+            {
+                let Some(Operand::Vector { reg, .. }) = *data else {
+                    return Err("a buffer result");
+                };
+                let vals = self.memory_load_dwords(sum, hi, guard, count as u8);
+                for (k, x) in vals.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
             }
             if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
                 off = byte;

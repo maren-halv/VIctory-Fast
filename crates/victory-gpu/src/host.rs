@@ -11254,6 +11254,9 @@ impl HostList {
     /// refreshes for its guest input/postbuild buffers.
     pub(crate) fn push_dxr_op(&self, op: crate::dxr::DxrOp) {
         crate::dxr::prepare_list_op(self, &op);
+        if matches!(op, crate::dxr::DxrOp::PremapMemory { .. }) {
+            return;
+        }
         self.deferred().dxr_ops.push(op);
     }
 
@@ -13646,7 +13649,7 @@ fn fold_structural_front(steps: &[Step], textures: bool) -> ListFront {
                     last = i;
                     copies[i].written = true;
                 }
-                Step::Copy(..) | Step::Placed(_) => {
+                Step::Copy(..) | Step::Placed(_) | Step::Run(_) => {
                     has_title_writes = true;
                 }
                 Step::Texture(upload) if textures => {
@@ -15997,16 +16000,19 @@ fn process_meter_tick(mut tick: MeterTick, caption: &mut Option<Vec<u16>>) {
         if crate::resource::held_only() {
             let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
             let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
+            let pool_stats = crate::pool::block_stats();
             tracing::info!(
                 "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
                  levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                  {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
-                 out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
+                 out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free ({} MB trapped holes / {} MB blocks); \
                  {} looks for textures to let go, {:.2} ms each, the longest {:.1}",
                 bytes >> 20,
                 whole >> 20,
                 crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
                 crate::pool::empty_block_bytes() >> 20,
+                pool_stats.internal_free_bytes >> 20,
+                pool_stats.total_block_bytes >> 20,
                 crate::resource::SWEPT_US[0].load(Ordering::Relaxed),
                 crate::resource::SWEPT_US[1].load(Ordering::Relaxed) as f64
                     / 1e3
@@ -16271,6 +16277,8 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         // SAFETY: a live resource.
+        #[cfg(feature = "diagnostics")]
+        crate::rt_diff::drain_completed();
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.

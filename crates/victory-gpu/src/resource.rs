@@ -1484,6 +1484,10 @@ struct Hosted {
     /// `now_ms()` when this placed filled texture was first observed with its
     /// title memory unmapped (`0` while mapped); used for fast unmapped eviction.
     unmapped_since: std::sync::atomic::AtomicU64,
+    /// Packed `pool::encode_pool_tag(class, block)` for placed pooled textures
+    /// (`0` for standalone committed/tiled textures); used by `let_go_idle` to
+    /// drain sparsest heaps first instead of punching random holes in dense heaps.
+    pool_tag: std::sync::atomic::AtomicU32,
 }
 
 #[cfg(any(windows, test))]
@@ -2650,7 +2654,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let reserved = if use_tiled {
                 host_texture_as(&r.desc, r.host.state, clear, true)
                     .ok()
-                    .map(|(t, _, _)| t)
+                    .map(|(t, _, _, _)| t)
             } else {
                 None
             };
@@ -2681,10 +2685,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         let made_texture = match texture {
-            Some(texture) => Ok((texture, &[][..], false)),
+            Some(texture) => Ok((texture, &[][..], false, 0u32)),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
-        let (texture, castable, initial_common) = match made_texture {
+        let (texture, castable, initial_common, pool_tag) = match made_texture {
             Ok(made) => made,
             Err(NoTexture::Refused) => {
                 r.host.refused.store(true, Relaxed);
@@ -2755,6 +2759,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             crate::tiles::register_candidate(serial, &arc, r.data() as u64, this as usize);
         }
         *made = Some((arc, twin));
+        r.host.pool_tag.store(pool_tag, Relaxed);
         r.host.has_made.store(true, std::sync::atomic::Ordering::Release);
         r.host.has_twin.store(false, std::sync::atomic::Ordering::Release);
         r.host.unmapped_since.store(0, Relaxed);
@@ -2855,12 +2860,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // ([`targets_room_kept`]), and Native DXR AS slabs
         // (`crate::dxr::dxr_room_kept`) counts as used.
         Some([budget, used, ..]) => {
-            (used.saturating_sub(crate::pool::empty_block_bytes())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept()
-                + crate::dxr::dxr_room_kept())
-            .saturating_sub(crate::host::retired_vram_bytes())
-                < budget / 100 * room_percent()
+            // Credit reusable free holes inside already-resident pooled texture heaps so
+            // active scene textures never starve black while `let_go_idle` drains sparse heaps.
+            let pool_reusable = crate::pool::empty_block_bytes()
+                .saturating_add(crate::pool::internal_free_bytes() * 3 / 4);
+            used < budget / 100 * 97
+                && (used.saturating_sub(pool_reusable)
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept()
+                    + crate::dxr::dxr_room_kept())
+                .saturating_sub(crate::host::retired_vram_bytes())
+                    < budget / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -3422,6 +3432,40 @@ const LIVE_IDLE_EVICT_VRAM_PCT: u64 = 86;
 /// Keeps `unmapped_grace_ms = 1_000 ms` on pressure, but never slashes live
 /// texture `idle_ms` while local VRAM is `< 86%` and commit is not critical.
 /// Returns `(unmapped_grace_ms, effective_idle_ms)`.
+/// Computes effective idle age (ms) and eviction sort bucket for a filled
+/// texture under VRAM pressure so eviction drains standalone textures and
+/// sparse pooled heaps to 0% instead of shredding hot textures out of dense heaps.
+#[cfg(any(windows, test))]
+fn pool_eviction_policy(
+    base_idle_ms: u64,
+    pool_tag: u32,
+    occ_pct: u8,
+    internal_free_bytes: u64,
+    _emergency: bool,
+) -> (u64, u8) {
+    const SPARSE_DRAIN_OCC_PCT: u8 = 40;
+    const SPARSE_DRAIN_IDLE_MS: u64 = 250;
+    const DENSE_OCC_PCT: u8 = 65;
+    const DENSE_PROTECT_HOLES: u64 = 256 << 20;
+    const DENSE_MIN_IDLE_MS: u64 = 15_000;
+    if pool_tag == 0 {
+        return (base_idle_ms, 0);
+    }
+    let bucket = 1 + (occ_pct.min(100) / 5);
+    let idle = if occ_pct <= SPARSE_DRAIN_OCC_PCT && internal_free_bytes >= DENSE_PROTECT_HOLES {
+        // Sparse heaps (>=60% trapped holes) drain stragglers quickly so their
+        // ID3D12Heap returns to WDDM (live textures re-place into dense heaps).
+        base_idle_ms.min(SPARSE_DRAIN_IDLE_MS)
+    } else if occ_pct >= DENSE_OCC_PCT && internal_free_bytes >= DENSE_PROTECT_HOLES {
+        // Keep dense heaps protected even under emergency VRAM pressure whenever
+        // >= 256 MiB of trapped holes already exist in sparser heaps to drain first.
+        base_idle_ms.max(DENSE_MIN_IDLE_MS)
+    } else {
+        base_idle_ms
+    };
+    (idle, bucket)
+}
+
 #[cfg(any(windows, test))]
 fn sweep_thresholds(
     unmapped_grace_ms: u64,
@@ -3454,7 +3498,6 @@ fn sweep_once() {
     const UNMAPPED_BATCH: usize = 2048;
     const MAX_UNMAPPED_PER_TICK: u64 = 512;
     const PART_ACTIVE: usize = 2048;
-    const PART_EMERGENCY: usize = 4096;
     const MAX_RETIRE_PER_CALL: u64 = 256;
 
     let began = std::time::Instant::now();
@@ -3527,6 +3570,7 @@ fn sweep_once() {
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.unmapped_since.store(0, Relaxed);
+                r.host.pool_tag.store(0, Relaxed);
                 r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
                 let taken = made.take();
                 active_filled_remove(at);
@@ -3597,11 +3641,13 @@ fn sweep_once() {
         };
 
     if !skip_idle {
-        let part = if emergency { PART_EMERGENCY } else { PART_ACTIVE };
+        const PART_DRAIN: usize = 8192;
+        let part = if emergency || most != u64::MAX { PART_DRAIN } else { PART_ACTIVE };
+        let pool_stats = (most != u64::MAX).then(crate::pool::block_stats);
         let wrapped_pressure;
-        let candidates: Vec<Held> = {
-            let mut by_age: Vec<(u8, u64, usize)> = Vec::new();
-            let mut plain: Vec<usize> = Vec::new();
+        let candidates: Vec<(Held, u64)> = {
+            let mut by_age: Vec<(u8, u8, u32, u64, usize, u64)> = Vec::new();
+            let mut plain: Vec<(usize, u64)> = Vec::new();
             {
                 let mut active = active_filled();
                 wrapped_pressure = active.take_chunk(false, part, |at| {
@@ -3612,38 +3658,51 @@ fn sweep_once() {
                     }
                     let used = r.host.used.load(Relaxed);
                     let remade = r.host.gone.load(Relaxed);
-                    let need_ms = remade_idle_ms(idle_ms, remade);
+                    let tag = r.host.pool_tag.load(Relaxed);
+                    let base_need = remade_idle_ms(idle_ms, remade);
+                    let (need_ms, occ_bucket) = match &pool_stats {
+                        Some(ps) => pool_eviction_policy(
+                            base_need,
+                            tag,
+                            ps.occ_pct(tag),
+                            ps.internal_free_bytes,
+                            emergency,
+                        ),
+                        None => (base_need, 0),
+                    };
                     if used != 0
                         && fills(&r.desc)
                         && crate::host::long_ago(used, need_ms, IDLE_FRAMES)
                         && crate::object::add_ref_alive(at as This)
                     {
                         if most != u64::MAX {
-                            by_age.push((u8::from(remade), used & 0xffff_ffff, at));
+                            // Sort sparse heaps (<=40% full, occ_bucket <= 9) ahead of `remade` so
+                            // sparse blocks drain to 0% and return their ID3D12Heap to WDDM.
+                            let remade_tier = if occ_bucket <= 9 { 0u8 } else { u8::from(remade) };
+                            by_age.push((remade_tier, occ_bucket, tag, used & 0xffff_ffff, at, need_ms));
                         } else {
-                            plain.push(at);
+                            plain.push((at, need_ms));
                         }
                     }
                 });
             }
             if most != u64::MAX {
                 by_age.sort_unstable();
-                by_age.into_iter().map(|(_, _, at)| Held(at as This)).collect()
+                by_age.into_iter().map(|(_, _, _, _, at, need)| (Held(at as This), need)).collect()
             } else {
-                plain.into_iter().map(|at| Held(at as This)).collect()
+                plain.into_iter().map(|(at, need)| (Held(at as This), need)).collect()
             }
         };
         let max_retire = if emergency { MAX_RETIRE_PER_CALL * 2 } else { MAX_RETIRE_PER_CALL };
         let mut idle_went = 0u64;
         let mut idle_bytes = 0u64;
-        for held in candidates {
+        for (held, need_ms) in candidates {
             if idle_bytes >= most || idle_went >= max_retire {
                 break;
             }
             let at = held.0 as usize;
             let r = resource(held.0);
             let used = r.host.used.load(Relaxed);
-            let need_ms = remade_idle_ms(idle_ms, r.host.gone.load(Relaxed));
             if used == 0
                 || !fills(&r.desc)
                 || !crate::host::long_ago(used, need_ms, IDLE_FRAMES)
@@ -3662,6 +3721,7 @@ fn sweep_once() {
                     crate::texture::unstage(at as This);
                     r.host.wanted.store(u32::MAX, Relaxed);
                     r.host.unmapped_since.store(0, Relaxed);
+                    r.host.pool_tag.store(0, Relaxed);
                     r.host.has_made.store(false, std::sync::atomic::Ordering::Release);
                     let taken = made.take();
                     active_filled_remove(at);
@@ -4546,6 +4606,7 @@ fn host_texture(
         windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
         bool,
+        u32,
     ),
     NoTexture,
 > {
@@ -4565,6 +4626,7 @@ fn host_texture_as(
         windows::Win32::Graphics::Direct3D12::ID3D12Resource,
         &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
         bool,
+        u32,
     ),
     NoTexture,
 > {
@@ -4626,7 +4688,7 @@ fn host_texture_as(
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
         // SAFETY: the description has the host layout, as below.
-        && let Some(t) = unsafe {
+        && let Some((t, tag)) = unsafe {
             crate::pool::texture(
                 &host.device,
                 (&raw const d).cast(),
@@ -4637,7 +4699,7 @@ fn host_texture_as(
         crate::host::name(&t, || {
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
-        return Ok((t, &[], false));
+        return Ok((t, &[], false, tag));
     }
     let mut texture: Option<ID3D12Resource> = None;
     let mut castable: &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT] = &[];
@@ -4733,7 +4795,7 @@ fn host_texture_as(
         let suffix = if castable.is_empty() { "" } else { " (castable)" };
         format!("texture {}x{} f{} flags {:#x}{suffix}", d.width, d.height, d.format, d.flags)
     });
-    Ok((texture, castable, initial_common))
+    Ok((texture, castable, initial_common, 0))
 }
 
 /// The host copy of title texture `this` if it is made and was made
@@ -4904,6 +4966,7 @@ fn hand_out_resource(
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
             unmapped_since: std::sync::atomic::AtomicU64::new(0),
+            pool_tag: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -7088,7 +7151,7 @@ float4 lit() : SV_Target { return 1.0; }
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
         };
-        // Verify CreateCommittedResource3 across the shapes the title aliases:
+        // Verify CreateCommittedResource3 across the shapes titles alias:
         // 2D R32_UINT, 2D R32_TYPELESS, 2D cube/array with mips, 3D volume, and RT+UAV.
         let shapes = [
             ResourceDesc {
@@ -7888,5 +7951,23 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert!(!parse_evict_targets(None));
         assert!(!parse_evict_targets(Some("0")));
         assert!(parse_evict_targets(Some("1")));
+    }
+
+    #[test]
+    fn pool_eviction_policy_drains_sparse_and_protects_dense() {
+        let big_holes = 512 << 20;
+        let small_holes = 64 << 20;
+        // Standalone committed texture (tag == 0): bucket 0, base idle preserved.
+        assert_eq!(pool_eviction_policy(1_500, 0, 100, big_holes, false), (1_500, 0));
+        // Sparse heap (<=40% full) with big trapped holes: fast 250ms drain, low bucket.
+        let (sparse_idle, sparse_b) = pool_eviction_policy(1_500, 7, 35, big_holes, false);
+        assert_eq!(sparse_idle, 250);
+        assert!(sparse_b > 0 && sparse_b <= 9);
+        // Dense heap (>=65% full) protected to 15s even under emergency while big trapped holes exist.
+        let (dense_idle, dense_b) = pool_eviction_policy(1_500, 9, 85, big_holes, true);
+        assert_eq!(dense_idle, 15_000);
+        assert!(dense_b > sparse_b);
+        // Low trapped holes bypasses dense protection so normal eviction proceeds.
+        assert_eq!(pool_eviction_policy(1_500, 9, 85, small_holes, false).0, 1_500);
     }
 }

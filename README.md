@@ -45,7 +45,7 @@ Measured on **AMD Ryzen 7 7800X3D · AMD Radeon RX 9070 XT (16 GB, RDNA 4) · 32
 | **Series S — Native DXR 1.1 RT** | `--release` (measured, `78b3b7b`, parity default) | **~34.6–34.8 fps** settled (`p1 23.0 fps`, `max 43.5 ms`) | **34.8+ fps** | `28.8 ms/f`, lifted `SLOT_DXR_NORMALS` + two-pass `tMax` pre-shrink + mask-split `FrontBackTrack` + chunked `let_go_idle`, `0` faults |
 | **Series S — Software RT** | `--release` (measured, `d1686f1`, 165s) | **~11.7 fps** settled (`12.0 fps` overall med) | **18.8 fps** | `1.4 ms` med / `4.7 ms` settled GPU wait, `54.4 ms` prep, `11.3 GB` max VRAM (`128.6 ms` timed `diag`) |
 | **Series X (1440p) — Software RT** | `--release` (measured) | **~8.2 fps** | **19.9 fps** | Software BVH emulation (`175.8 ms` GPU in timed `diag`) |
-| **Series X (1440p, FSR 4.1.2) — Native DXR 1.1 RT** | `--release` (measured, `231cbbb`, `VICTORY_AMBIENT=0`) | **~24–28 fps** full walkthrough (`39.0–39.6 fps` lighter scenes, `p1 11–14 fps` heavy corridor/dayroom) | **39.6+ fps** | Full interior GI parity (`tri1` + 64-matrix OBB/center/scale BVH4 inverse + single-pass primary-TLAS `FrontBackTrack` + full 8-bit `InstanceInclusionMask` + `64/64` corpus BVH shaders lifted) + ReBAR BAR cap (`640 MiB` cold / `8/sweep` eviction, `0` `0x887A0006` hangs across 7/7 runs) + `0` D3D12 Debug Layer errors + `0` GPU faults (`VRAM 12.7 GB`, `DXR slab 536 MB`, `209 MB` free) |
+| **Series X (1440p, FSR 4.1.2) — Native DXR 1.1 RT** | `--release` (measured, `481c332`, `VICTORY_AMBIENT=0`, `VICTORY_BVH_BUILDER=0`) | **~32.4 fps** outdoor (`32.2` settled, `p1 15.2 fps`) / **~23.8–24.6 fps** heavy indoor (`p1 10.4 fps`) | **49.6 fps** | Full indoor & outdoor GI/shadow parity (`97.3%–100%` per-shader `RT_DIFF` match vs. SW-BVH; `EXTRACT_BVH4_HLSL` corrupt-node guard, static BVH4 premap/rehydration, compacted BLAS GC protection `missing_blas=0`, `tri1` + 64-matrix OBB inverse, single-pass primary-TLAS `FrontBackTrack`, pooled texture hole crediting preventing starvation) + `0` D3D12 Debug Layer errors (`0` non-820 warnings) + `0` GPU faults + `0` hangs (`30.9 ms/f` outdoor, `0.0 ms` GPU wait) |
 
 ### Native DXR 1.1 vs. Software BVH (Head-to-Head `VICTORY_GPU_TIMING=1` + `DRED`, Series S Profile)
 
@@ -137,7 +137,7 @@ target\release\victory.exe warm --used
 | `VICTORY_AMBIENT_RT=1` | RT-off ambient/sky-miss reflection clamping for natural indoor lighting |
 | `VICTORY_NATIVE_RT=1` | Enable native D3D12 DXR 1.1 `RayQuery` lifting & host AS management |
 | `VICTORY_NATIVE_RT_ANYHIT=1` | Force closest-hit `AnyHit` loops onto `RayQuery` `Proceed()` (default off on RDNA 4) |
-| `VICTORY_BVH_BUILDER=1` | Enable BVH builder support (paired with `VICTORY_NATIVE_RT=1` or software fallback) |
+| `VICTORY_BVH_BUILDER=0` / `1` | `0` for native DXR 1.1 (`VICTORY_NATIVE_RT=1`, skips software BVH build overhead); `1` for software BVH fallback |
 | `VICTORY_D3D12_DRED=1` / `light` | Enable D3D12 DRED breadcrumbs for GPU fault diagnostics |
 | `VICTORY_GPU_TIMING=1` | Log per-command GPU execution times (pair with `diag` build + DRED) |
 | `VICTORY_CACHE_DIR` | Override local shader/pipeline cache directory (default under `%LOCALAPPDATA%`) |

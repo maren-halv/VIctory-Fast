@@ -428,9 +428,34 @@ impl Memory {
         Some(n)
     }
 
+    /// Clears a stale directory entry pointing at a destroyed/unmapped title
+    /// buffer (`Shadow::is_dead`) so a newly streamed allocation (such as a
+    /// packed BVH4) reusing those guest virtual pages never hits read-only
+    /// zombie buffer data.
+    fn evict_dead_copy(&mut self, page: u64) -> bool {
+        if page >= u64::from(MEMORY_PAGES) || self.pages.contains_key(&page) {
+            return false;
+        }
+        let Some(n) = self.copy_of(page) else {
+            return false;
+        };
+        if self.copies.get(n).is_some_and(|s| s.is_dead()) {
+            let entry = self.entry(page);
+            // SAFETY: an entry of the directory, under the mutex.
+            unsafe {
+                entry.write_volatile(0);
+                entry.add(1).write_volatile(0);
+            }
+            crate::watch::wrote(entry as usize, 8);
+            return true;
+        }
+        false
+    }
+
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        self.evict_dead_copy(page);
         if self.copy_of(page).is_some() {
             return true;
         }
@@ -449,21 +474,35 @@ impl Memory {
             // Every page the copy holds whole, not only the one asked for.
             // shortcut: a page of a title buffer inside this one that has a
             // copy of its own is given this copy too.
+            let is_open = self.open.contains(&n);
             if fresh {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    let entry = self.entry(at / PAGE);
+                    let p = at / PAGE;
+                    self.evict_dead_copy(p);
+                    let entry = self.entry(p);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                        if is_open {
+                            fill(entry, n, at - first);
+                        } else {
+                            close(entry, n, at - first);
+                        }
+                        crate::watch::wrote(entry as usize, 8);
                     }
                     at += PAGE;
                 }
             }
+            let entry = self.entry(page);
             // SAFETY: as above.
-            if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+            if unsafe { entry.read() } == 0 {
+                if is_open {
+                    fill(entry, n, start - shadow.span().0);
+                } else {
+                    close(entry, n, start - shadow.span().0);
+                }
+                crate::watch::wrote(entry as usize, 8);
             }
             return true;
         }
@@ -869,7 +908,9 @@ impl Memory {
             },
         );
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        let entry = self.entry(page);
+        fill(entry, copy, at as u64 - self.copies[copy].span().0);
+        crate::watch::wrote(entry as usize, 8);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -958,23 +999,35 @@ impl Memory {
     /// A dispatch of the builder was given `address` to write: if it is in a
     /// title buffer's copy, stores by address reach that from here on.
     fn opens(&mut self, address: u64) {
-        let Some(n) = self.map(address / PAGE).then(|| self.copy_of(address / PAGE)).flatten() else {
+        let target_page = address / PAGE;
+        let Some(n) = self.map(target_page).then(|| self.copy_of(target_page)).flatten() else {
             return;
         };
-        if self.pages.contains_key(&(address / PAGE)) || !self.open.insert(n) {
+        if self.pages.contains_key(&target_page) {
             return;
         }
-        // (Its pages hold what the CPU writes beside the builder's scratch.)
-        self.copies[n].keep_stores();
+        let newly_opened = self.open.insert(n);
+        // SAFETY: an entry of the directory, under the mutex.
+        let still_closed = (unsafe { self.entry(target_page).read() } & MEMORY_READ_ONLY) != 0;
+        if !newly_opened && !still_closed {
+            return;
+        }
+        if newly_opened {
+            // (Its pages hold what the CPU writes beside the builder's scratch.)
+            self.copies[n].keep_stores();
+            let (first, len) = self.copies[n].span();
+            tracing::info!(
+                start = format_args!("{first:#x}"),
+                len,
+                "title memory by address: the structure builder may store in a title buffer"
+            );
+        }
         let (first, len) = self.copies[n].span();
-        tracing::info!(
-            start = format_args!("{first:#x}"),
-            len,
-            "title memory by address: the structure builder may store in a title buffer"
-        );
-        for page in first.div_ceil(PAGE)..(first + len) / PAGE {
-            if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+        for page in first / PAGE..(first + len) / PAGE {
+            if self.copy_of(page) == Some(n) && page * PAGE >= first {
+                let entry = self.entry(page);
+                fill(entry, n, page * PAGE - first);
+                crate::watch::wrote(entry as usize, 8);
             }
         }
     }
@@ -1022,13 +1075,19 @@ impl Memory {
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
+            let mut page_changed = 0usize;
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let c = merge(&title, ours, never);
+                page_changed += c;
+                self.stats.changed += c as u64 * 4;
+            }
+            if never || page_changed > 0 {
+                crate::watch::wrote(held.at, PAGE as usize);
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -1083,6 +1142,7 @@ impl Memory {
             self.packed.insert(address, Packed { frame: self.frame, len, header });
             self.packed_order.push(address);
             for page in page..=last {
+                self.evict_dead_copy(page);
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
                     continue;
@@ -1095,9 +1155,26 @@ impl Memory {
             self.stats.packed_bytes += len;
         }
         for page in page..=last {
+            self.evict_dead_copy(page);
+            if self.copy_of(page).is_none() {
+                let _ = self.place(page);
+            }
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
-            self.take(page, from as usize, to as usize, true);
+            if self.pages.contains_key(&page) {
+                self.take(page, from as usize, to as usize, true);
+            } else if let Some(n) = self.copy_of(page) {
+                // Live title buffer overlapping a packed BVH4: ensure stores can reach it
+                // and resend the compressed bytes from title memory.
+                self.opens(page * PAGE);
+                let shadow = &self.copies[n];
+                let (s_start, s_len) = shadow.span();
+                let abs_from = page * PAGE + from;
+                let abs_to = page * PAGE + to;
+                if abs_from >= s_start && abs_to <= s_start.saturating_add(s_len) {
+                    shadow.resend((abs_from - s_start) as usize, (abs_to - s_start) as usize);
+                }
+            }
         }
         self.stats.packed += 1;
     }
@@ -1516,13 +1593,24 @@ pub(crate) fn ready(
             // list is submitted ([`Memory::land`]).
             if let Some((len, _)) = m.packed_at(at) {
                 packed = true;
+                let is_written = written.contains(&at);
                 for page in at / PAGE..=(at + len - 1) / PAGE {
+                    m.evict_dead_copy(page);
                     let new = m.copy_of(page).is_none();
-                    if m.map(page)
-                        && new
-                        && let Some(held) = m.pages.get_mut(&page)
-                    {
-                        held.theirs = true;
+                    if m.map(page) {
+                        if new && let Some(held) = m.pages.get_mut(&page) {
+                            held.theirs = true;
+                        } else if !m.pages.contains_key(&page) && let Some(n) = m.copy_of(page) {
+                            if is_written {
+                                m.opens(page * PAGE);
+                            }
+                            let shadow = m.copies[n].clone();
+                            let from = at.max(page * PAGE);
+                            let to = (at + len).min((page + 1) * PAGE);
+                            if to > from {
+                                shadow.refresh(list, from, to - from);
+                            }
+                        }
                     }
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
@@ -1532,6 +1620,15 @@ pub(crate) fn ready(
                     m.land(at);
                 }
             });
+            // Keep enough free arena pages pre-allocated before `bring_up` so
+            // `Memory::land(at)` at submission time never runs out of free pages
+            // mid-batch when a newly streamed packed BVH4 spans multiple pages.
+            while m.free_pages < 512 && m.pages.len() + m.free_pages < MOST {
+                let bytes = next_arena_bytes(true);
+                if !m.another(bytes) {
+                    break;
+                }
+            }
             m.bring_up(list, m.copies.len());
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
@@ -1704,6 +1801,20 @@ fn ephemeral_release_allowed() -> bool {
 /// `EXTRACT_BVH4_HLSL` executes. Already-mapped pages are left untouched so
 /// GPU-rehydrated BVH4 nodes are never overwritten by stale CPU memory.
 pub(crate) fn premap_range(list: &HostList, start_va: u64, size_bytes: u64) -> usize {
+    premap_range_with_write(list, start_va, size_bytes, false)
+}
+
+/// Pre-maps any unmapped 64 KiB pages covering `[start_va, start_va + size_bytes)`
+/// into `Memory`'s directory and schedules their upload on `list`. When `writable`
+/// is true (e.g. a `Rehydrate` destination range), any overlapping live title buffer
+/// is opened for builder stores (`opens`) and refreshed so `LeafRehydration` never
+/// drops writes to read-only shadow pages.
+pub(crate) fn premap_range_with_write(
+    list: &HostList,
+    start_va: u64,
+    size_bytes: u64,
+    writable: bool,
+) -> usize {
     if start_va == 0 || size_bytes == 0 {
         return 0;
     }
@@ -1732,17 +1843,33 @@ pub(crate) fn premap_range(list: &HostList, start_va: u64, size_bytes: u64) -> u
         let first = start_va / PAGE;
         let last = (start_va.saturating_add(clamped) - 1) / PAGE;
         let mut mapped = 0usize;
+        let mut touched_dir = false;
         for page in first..=last {
-            if m.copy_of(page).is_some() {
-                continue;
+            if m.evict_dead_copy(page) {
+                touched_dir = true;
             }
-            if m.map(page) {
-                crate::watch::wrote(m.entry(page) as usize, 8);
-                m.bring(page, page + 1);
-                mapped += 1;
+            if m.copy_of(page).is_none() {
+                if m.map(page) {
+                    crate::watch::wrote(m.entry(page) as usize, 8);
+                    if m.pages.contains_key(&page) {
+                        m.bring(page, page + 1);
+                    }
+                    mapped += 1;
+                    touched_dir = true;
+                }
+            }
+            if writable && !m.pages.contains_key(&page) && let Some(n) = m.copy_of(page) {
+                m.opens(page * PAGE);
+                let shadow = m.copies[n].clone();
+                let from = start_va.max(page * PAGE);
+                let to = start_va.saturating_add(clamped).min((page + 1) * PAGE);
+                if to > from {
+                    shadow.refresh(list, from, to - from);
+                }
+                touched_dir = true;
             }
         }
-        if mapped > 0 {
+        if touched_dir {
             m.bring_up(list, m.copies.len());
         }
         mapped

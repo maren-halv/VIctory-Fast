@@ -5633,8 +5633,17 @@ impl State {
             }
         }
         list.note_gpu_work();
-        // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(gx, gy, gz) };
+        #[cfg(feature = "diagnostics")]
+        let did_diff = self.run_rt_diff(list, p, "dispatch", |cl| {
+            // SAFETY: an open list with everything set.
+            unsafe { cl.Dispatch(gx, gy, gz) };
+        });
+        #[cfg(not(feature = "diagnostics"))]
+        let did_diff = false;
+        if !did_diff {
+            // SAFETY: an open list with everything set.
+            unsafe { list.list.Dispatch(gx, gy, gz) };
+        }
         self.buffers_written(list);
         self.local_dispatched += 1;
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -5643,6 +5652,161 @@ impl State {
         {
             self.invalidate_compute_host_state();
         }
+    }
+
+    /// Diagnostic-only in-frame SW-BVH vs. Native DXR dual-dispatch hook
+    /// (`VICTORY_NATIVE_RT_DIFF`). Returns `true` when dual-dispatch ran (and
+    /// already executed the live Native DXR dispatch on `list`).
+    #[cfg(feature = "diagnostics")]
+    fn run_rt_diff(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        dispatch_kind: &'static str,
+        mut exec: impl FnMut(&ID3D12GraphicsCommandList),
+    ) -> bool {
+        if !crate::rt_diff::on() {
+            return false;
+        }
+        let Some(stage) = p.stages.first() else {
+            return false;
+        };
+        let t = stage.translated();
+        if !t.has_rt11 {
+            return false;
+        }
+        let frame = crate::frame::current();
+        if !crate::rt_diff::try_claim(frame, stage.shader.full_hash) {
+            return false;
+        }
+        let Some(sw) = crate::pipeline::sw_twin_pipeline(&stage.shader) else {
+            return false;
+        };
+        let sw_pipe = Some(sw);
+        let mut bound_uavs: Vec<crate::rt_diff::BoundUav> = Vec::new();
+        let mut seen: Vec<(usize, u64)> = Vec::new();
+        let push_tex = |bound_uavs: &mut Vec<crate::rt_diff::BoundUav>,
+                        seen: &mut Vec<(usize, u64)>,
+                        label: String,
+                        res: ID3D12Resource| {
+            let key = (res.as_raw() as usize, 0u64);
+            if !seen.contains(&key) {
+                seen.push(key);
+                // SAFETY: live D3D12 resource.
+                let desc = unsafe { res.GetDesc() };
+                bound_uavs.push(crate::rt_diff::BoundUav::Texture {
+                    slot_label: label,
+                    res,
+                    desc,
+                });
+            }
+        };
+        let push_buf = |bound_uavs: &mut Vec<crate::rt_diff::BoundUav>,
+                        seen: &mut Vec<(usize, u64)>,
+                        label: String,
+                        s: &crate::shadow::Shadow,
+                        va: u64,
+                        req_len: u64| {
+            let off = s.offset(va);
+            // SAFETY: live D3D12 buffer.
+            let total = unsafe { s.buffer.GetDesc().Width };
+            let avail = total.saturating_sub(off);
+            let bytes = if req_len == 0 { avail } else { req_len.min(avail) };
+            let key = (s.buffer.as_raw() as usize, off);
+            if bytes > 0 && !seen.contains(&key) {
+                seen.push(key);
+                bound_uavs.push(crate::rt_diff::BoundUav::Buffer {
+                    slot_label: label,
+                    res: s.buffer.clone(),
+                    offset: off,
+                    bytes,
+                });
+            }
+        };
+        for g in &t.tables.groups {
+            if !g.has_uav {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(g.slot)) else {
+                continue;
+            };
+            for u in &g.entries {
+                if u.kind != ResourceType::Uav {
+                    continue;
+                }
+                let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                else {
+                    continue;
+                };
+                let label = format!("t{}_u{}", g.slot, u.table_offset_dwords / 8);
+                match view {
+                    View::Unordered(r, _, _) => {
+                        if let Some((ptr, len)) = crate::resource::buffer_bytes(r as This) {
+                            let va = ptr as usize as u64;
+                            if va != 0
+                                && let Some(s) = crate::shadow::find(va, len.max(4))
+                            {
+                                push_buf(&mut bound_uavs, &mut seen, label, &s, va, len);
+                            }
+                        } else if let Some(res) = crate::resource::host_resource(r as This) {
+                            push_tex(&mut bound_uavs, &mut seen, label, res.clone());
+                        }
+                    }
+                    View::Placed(true, resource_words, desc_words) => {
+                        let va = u64::from(desc_words[10]) | (u64::from(desc_words[11]) << 32);
+                        let len = crate::resource::placed_bytes(&resource_words).unwrap_or(0);
+                        if resource_words[0] == 1 {
+                            if va != 0
+                                && let Some(s) = crate::shadow::find(va, len.max(4))
+                            {
+                                push_buf(&mut bound_uavs, &mut seen, label, &s, va, len);
+                            }
+                        } else if let Some(View::Unordered(r, _, _)) =
+                            crate::descriptor::host::placed_texture(&view)
+                            && let Some(res) = crate::resource::host_resource(r as This)
+                        {
+                            push_tex(&mut bound_uavs, &mut seen, label, res.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &(slot, _) in &stage.root_uavs {
+            if slot == victory_shader::emit::SLOT_FAULTS {
+                continue;
+            }
+            if let Some(&Root::View(va)) = self.roots_ref(true).get(usize::from(slot))
+                && va != 0
+                && let Some(s) = crate::shadow::find(va, 4)
+            {
+                push_buf(&mut bound_uavs, &mut seen, format!("root_u{slot}"), &s, va, 0);
+            }
+        }
+        let shader_hash = stage.shader.hash.as_str().to_owned();
+        let pipeline_name = p.name.clone();
+        crate::rt_diff::record_dual_dispatch(
+            &list.list,
+            frame,
+            shader_hash,
+            pipeline_name,
+            dispatch_kind,
+            bound_uavs,
+            |cl, is_dxr| {
+                let target = if is_dxr {
+                    p
+                } else if let Some(ref sw) = sw_pipe {
+                    sw
+                } else {
+                    p
+                };
+                if !self.bind(list, target, true) {
+                    return false;
+                }
+                exec(cl);
+                true
+            },
+        )
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -7399,18 +7563,41 @@ impl State {
             self.mesh_scissor(list, true);
         }
         list.note_gpu_work();
-        // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
-            list.list.ExecuteIndirect(
-                &*signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
+        #[cfg(feature = "diagnostics")]
+        let did_diff = if kind == DISPATCH {
+            self.run_rt_diff(list, p, "indirect_dispatch", |cl| {
+                // SAFETY: an open list with everything set; the scratch buffer and
+                // host copies are kept alive by the list, and the signature is cached.
+                unsafe {
+                    cl.ExecuteIndirect(
+                        &*signature,
+                        max,
+                        &bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    )
+                };
+            })
+        } else {
+            false
         };
+        #[cfg(not(feature = "diagnostics"))]
+        let did_diff = false;
+        if !did_diff {
+            // SAFETY: an open list with everything set; the scratch buffer and
+            // host copies are kept alive by the list, and the signature is cached.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    &*signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+        }
         if is_mesh {
             self.mesh_scissor(list, false);
         }
@@ -7640,18 +7827,41 @@ impl State {
             self.mesh_scissor(list, true);
         }
         list.note_gpu_work();
-        // SAFETY: an open list with everything set; `bounded`, `signature`, and
-        // any rebased shadow buffers are kept alive for the list.
-        unsafe {
-            list.list.ExecuteIndirect(
-                signature,
-                max,
-                &bounded,
-                0,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
+        #[cfg(feature = "diagnostics")]
+        let did_diff = if kind == KIND_DISPATCH && !mutates_root_state {
+            self.run_rt_diff(list, p, "indirect_multi_dispatch", |cl| {
+                // SAFETY: an open list with everything set; `bounded`, `signature`, and
+                // any rebased shadow buffers are kept alive for the list.
+                unsafe {
+                    cl.ExecuteIndirect(
+                        signature,
+                        max,
+                        &bounded,
+                        0,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    )
+                };
+            })
+        } else {
+            false
         };
+        #[cfg(not(feature = "diagnostics"))]
+        let did_diff = false;
+        if !did_diff {
+            // SAFETY: an open list with everything set; `bounded`, `signature`, and
+            // any rebased shadow buffers are kept alive for the list.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    signature,
+                    max,
+                    &bounded,
+                    0,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+        }
         if mutates_root_state {
             // Multi-arg indirect signature modifies root constants/views on GPU.
             self.host_root_args[usize::from(p.compute)].clear();
