@@ -328,6 +328,19 @@ impl<B: Clone> Pool<B> {
         now_ms: u64,
         ripe: Ripe,
         dropped: &mut Vec<B>,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_with(len, align, now_ms, ripe, true, dropped, make)
+    }
+
+    fn take_ripe_with(
+        &mut self,
+        len: u64,
+        align: u64,
+        now_ms: u64,
+        ripe: Ripe,
+        allow_grow: bool,
+        dropped: &mut Vec<B>,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -393,6 +406,9 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                if !allow_grow {
+                    return None;
+                }
                 let memory = self.grow(now_ms, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 let start = self.blocks[i].as_mut()?.free.take(len, align)?;
@@ -407,7 +423,8 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            if self.empty_blocks < ripe.ahead
+            if allow_grow
+                && self.empty_blocks < ripe.ahead
                 && let Some(memory) = self.grow(now_ms, &mut make)
             {
                 self.add(memory, ripe.started);
@@ -573,6 +590,28 @@ static INTERNAL_FREE_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn internal_free_bytes() -> u64 {
     INTERNAL_FREE_TEXTURE_BYTES.load(Ordering::Relaxed)
+}
+
+thread_local! {
+    /// When `true`, texture allocation may only reuse already-resident free
+    /// holes inside existing pool heaps (never calling `CreateHeap` or
+    /// `CreateCommittedResource`).
+    static EXISTING_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn existing_only() -> bool {
+    EXISTING_ONLY.get()
+}
+
+pub(crate) fn with_existing_only<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXISTING_ONLY.set(self.0);
+        }
+    }
+    let _reset = Reset(EXISTING_ONLY.replace(on));
+    f()
 }
 
 /// Packs `(class, block)` into a non-zero `u32` tag (`0` means standalone/committed).
@@ -979,12 +1018,14 @@ pub(crate) unsafe fn texture(
     }
     let class = texture_class(info.SizeInBytes);
     let block_size = TEXTURE_BLOCKS[class as usize];
+    let allow_grow = !existing_only();
     let mut dropped = Vec::new();
-    let taken = lock(texture_pool(class)).take_ripe(
+    let taken = lock(texture_pool(class)).take_ripe_with(
         info.SizeInBytes,
         info.Alignment.max(1),
         now(),
         Ripe::now(),
+        allow_grow,
         &mut dropped,
         || {
             let desc = D3D12_HEAP_DESC {
@@ -1430,5 +1471,41 @@ mod tests {
         assert_eq!(pool.blocks(), 2 + SPARE_KEPT);
         // Keep surviving pieces referenced to avoid unused warnings.
         let _ = (b0_b, b1_b, p_dense, p_fill);
+    }
+
+    #[test]
+    fn existing_only_reuses_free_holes_without_growing_or_setting_backoff() {
+        let block = 8 << 20;
+        let mut pool: Pool<u32> = Pool::new(block, 0, SPARE_KEPT, None);
+        let mut dropped = Vec::new();
+        let calls = std::cell::Cell::new(0u32);
+        let mut make = || {
+            calls.set(calls.get() + 1);
+            Some(calls.get())
+        };
+        let (a, _, _) = pool.take(4 << 20, 4096, 100, 0, &mut dropped, &mut make).unwrap();
+        let (b, _, _) = pool.take(4 << 20, 4096, 100, 0, &mut dropped, &mut make).unwrap();
+        assert_eq!(calls.get(), 1);
+        // Pool is full: existing-only must fail without invoking `make` or setting retry_growth_at.
+        let denied = pool.take_ripe_with(
+            2 << 20,
+            4096,
+            100,
+            Ripe::immediate(0),
+            false,
+            &mut dropped,
+            &mut make,
+        );
+        assert!(denied.is_none());
+        assert_eq!(calls.get(), 1);
+        assert_eq!(pool.retry_growth_at, 0);
+        // Free `a` -> 4 MiB hole in resident block 0 -> existing-only reuses it with 0 new blocks.
+        pool.give(a, 1);
+        let (reused, _, _) = pool
+            .take_ripe_with(2 << 20, 4096, 100, Ripe::immediate(1), false, &mut dropped, &mut make)
+            .unwrap();
+        assert_eq!(reused.block, 0);
+        assert_eq!(calls.get(), 1);
+        let _ = (b, reused);
     }
 }

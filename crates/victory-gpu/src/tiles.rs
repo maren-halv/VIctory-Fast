@@ -545,7 +545,12 @@ pub(crate) fn reclaim_empty_heaps() {
 /// higher-occupancy / lower-index heaps within the matching size tier so upper
 /// heaps empty and get destroyed. A new 4 MiB (`<= 64` tiles) or 16 MiB
 /// (`65..=256` tiles) heap is made outside `POOL`'s lock when none fits.
+#[cfg(test)]
 fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+    take_inner(device, count, true)
+}
+
+fn take_inner(device: &ID3D12Device, count: u32, allow_new_heap: bool) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
@@ -565,6 +570,9 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
             h.last_alloc_fence = h.last_alloc_fence.max(started);
             return Some((h.heap.clone(), index, runs));
         }
+    }
+    if !allow_new_heap {
+        return None;
     }
     // Create the tiered heap (4 MiB or 16 MiB) without holding POOL.lock().
     let desc = D3D12_HEAP_DESC {
@@ -898,12 +906,27 @@ impl Tiled {
     /// the level would stay empty until the title writes the texture.
     pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, room: bool) -> (bool, bool) {
         match host() {
-            Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, room),
+            Some(host) => {
+                let (changed, missing, retired) = self.uploaded_on_reclaim_inner(
+                    host.queue(),
+                    &host.device,
+                    texture,
+                    held,
+                    room,
+                    reclaim_wanted(),
+                    true,
+                );
+                if let Some(retired) = retired {
+                    crate::host::retire(retired);
+                }
+                (changed, missing)
+            }
             None => (false, false),
         }
     }
 
     /// [`Tiled::uploaded`] on a queue and a device.
+    #[cfg(test)]
     pub(crate) fn uploaded_on(
         &self,
         queue: &ID3D12CommandQueue,
@@ -923,6 +946,7 @@ impl Tiled {
     /// [`Tiled::uploaded_on`] with an explicit reclamation toggle, returning any
     /// unmapped tile runs in [`RetiredTiles`] so the caller retires them after
     /// GPU work completes.
+    #[cfg(test)]
     pub(crate) fn uploaded_on_reclaim(
         &self,
         queue: &ID3D12CommandQueue,
@@ -931,6 +955,20 @@ impl Tiled {
         held: u32,
         room: bool,
         reclaim: bool,
+    ) -> (bool, bool, Option<RetiredTiles>) {
+        self.uploaded_on_reclaim_inner(queue, device, texture, held, room, reclaim, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn uploaded_on_reclaim_inner(
+        &self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        held: u32,
+        room: bool,
+        reclaim: bool,
+        reuse_existing_pool: bool,
     ) -> (bool, bool, Option<RetiredTiles>) {
         let floor = self.demote_floor.load(Ordering::Acquire);
         let floor_mask = if floor > 0 && floor < 32 { !((1u32 << floor) - 1) } else { u32::MAX };
@@ -947,13 +985,16 @@ impl Tiled {
         if small != 0 {
             BLANK[2].fetch_add(u64::from(small.count_ones()), Ordering::Relaxed);
         }
+        let grow_may = if room { named } else { card | small };
+        let existing_may = if !room && reuse_existing_pool { held & !grow_may } else { 0 };
         let (changed, retired) = self.give_locked(
             &mut given,
             queue,
             device,
             texture,
             named,
-            if room { named } else { card | small },
+            grow_may,
+            existing_may,
             reclaim,
         );
         let missing = self.without(named) != 0;
@@ -1037,6 +1078,7 @@ impl Tiled {
             texture,
             prev | levels | self.held.load(Ordering::Relaxed),
             levels,
+            0,
             false,
         );
         debug_assert!(retired.is_none());
@@ -1139,11 +1181,12 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        let (changed, retired) = self.give_locked(&mut given, queue, device, texture, named, may, false);
+        let (changed, retired) = self.give_locked(&mut given, queue, device, texture, named, may, 0, false);
         debug_assert!(retired.is_none());
         changed
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn give_locked(
         &self,
         given: &mut Given,
@@ -1152,10 +1195,12 @@ impl Tiled {
         texture: &ID3D12Resource,
         named: u32,
         may: u32,
+        existing_only_may: u32,
         reclaim: bool,
     ) -> (bool, Option<RetiredTiles>) {
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
-        let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        let can_grow = |level: u32| level < 32 && named & may & (1 << level) != 0;
+        let can_existing = |level: u32| level < 32 && named & existing_only_may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
 
         let mut retired = None;
@@ -1280,19 +1325,39 @@ impl Tiled {
             }
         }
 
-        // (subresource, tiles, the level if it has tiles of its own) to map now.
-        let mut wanted: Vec<(u32, u32, Option<usize>)> = Vec::new();
-        for level in 0..first_packed {
-            if given.levels[level as usize].is_none() && now(level) {
-                wanted.push((level, self.standard[level as usize], Some(level as usize)));
+        // (subresource, tiles, the level if it has tiles of its own, allow_new_heap) to map now.
+        // When reusing existing pool tiles under `!room`, map packed + smallest mips first
+        // so `first_shown` always stays contiguous instead of spending tiles on an unshowable mip 0.
+        let mut wanted: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
+        let packed_grow = self.packed > 0 && given.packed.is_none() && (first_packed..self.levels).any(can_grow);
+        let packed_existing =
+            self.packed > 0 && given.packed.is_none() && !packed_grow && (first_packed..self.levels).any(can_existing);
+        if existing_only_may != 0 {
+            if packed_grow || packed_existing {
+                wanted.push((first_packed, self.packed, None, packed_grow));
+            }
+            for level in (0..first_packed).rev() {
+                if given.levels[level as usize].is_none() {
+                    if can_grow(level) {
+                        wanted.push((level, self.standard[level as usize], Some(level as usize), true));
+                    } else if can_existing(level) {
+                        wanted.push((level, self.standard[level as usize], Some(level as usize), false));
+                    }
+                }
+            }
+        } else {
+            for level in 0..first_packed {
+                if given.levels[level as usize].is_none() && can_grow(level) {
+                    wanted.push((level, self.standard[level as usize], Some(level as usize), true));
+                }
+            }
+            if packed_grow {
+                wanted.push((first_packed, self.packed, None, true));
             }
         }
-        if self.packed > 0 && given.packed.is_none() && (first_packed..self.levels).any(now) {
-            wanted.push((first_packed, self.packed, None));
-        }
         let mut mapped_any = false;
-        for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+        for (subresource, tiles, level, allow_new_heap) in wanted {
+            let Some((heap, index, runs)) = take_inner(device, tiles, allow_new_heap) else {
                 continue;
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {

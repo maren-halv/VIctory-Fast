@@ -4753,15 +4753,15 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
-        if room {
+        let baking = crate::texture::BAKING.get();
+        // Room again (or a mandatory one-shot decoration bake): the slots held
+        // back while the card was full are due now (`full_card_pass`).
+        if room || baking {
             host.texture_slots_room(frame);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
-        let baking = crate::texture::BAKING.get();
         if baking {
             host.texture_slots_bake_written(frame);
         }
@@ -4965,6 +4965,20 @@ impl State {
                     );
                 }
             }
+            // A placed texture SRV redirected via relaxed format casting reads
+            // an existing host-written GPU target: no CPU-memory mapping check,
+            // VRAM upload, or staging budget is needed — mirror the slot now so
+            // bindless `HostHeap` readers (e.g. Radiance Cache atlases) never
+            // stay NULL on the `ahead_worker` thread.
+            if let Some((view, _)) = &record
+                && crate::descriptor::host::placed_relaxed_target(view).is_some()
+            {
+                if let Some(handle) = heap.handle(index) {
+                    let _ = host.mirror(index, handle, true);
+                }
+                host.texture_slot_done(index, write, None);
+                continue;
+            }
             let mut partly = None;
             let mut there = None;
             if let Some((View::Placed(false, resource, desc), _)) = &record {
@@ -5027,28 +5041,19 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            let mut pool_only = false;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 // One-shot decoration bakes (`required || baking`) cannot retry:
                 // refusing their source textures leaves descriptor slots NULL (#000000)
                 // and permanently bakes pitch-black ped skin/clothing atlases.
+                // Regular new textures may still reuse already-resident free holes in
+                // `pool` / `tiles` (strictly 0 new VRAM) instead of going black while
+                // evicted holes sit idle.
                 if !allow_upload_without_room(required, baking, has_its_texture) {
-                    refused += 1;
-                    if full_card_pass() {
-                        // Held back for the frames of about four seconds
-                        // (`most`), or until the card has room; the pass
-                        // goes on, within a count that bounds one pass.
-                        host.texture_slot_held(index, write, frame + most);
-                        if refused > 1024 {
-                            break;
-                        }
-                    } else if refused > 256 {
-                        break;
-                    }
-                    continue;
-                }
-                if has_its_texture {
+                    pool_only = true;
+                } else if has_its_texture {
                     let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
                     if n == 1 || n.is_multiple_of(500) {
                         tracing::info!(
@@ -5091,43 +5096,55 @@ impl State {
                 && !sync_bake
                 && crate::descriptor::host::show_after()
                 && !slot_made_from;
-            let (view, bake_key) = if ahead_worker {
-                // On the worker the slot shows the view when the upload is in
-                // the queue (`crate::heap_worker::Batch::publish`).
-                (record.as_ref().map(|(view, _)| view.clone()), None)
-            } else if sync_bake {
-                match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
-                    Some((view, key)) => (Some(view), Some(key)),
-                    None => (None, None),
-                }
-            } else {
-                let view = heap.handle(index).and_then(|handle| {
-                    if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
-                });
-                (view, None)
-            };
+            let (view, bake_key, placed, resource, texture) = crate::pool::with_existing_only(pool_only, || {
+                let (view, bake_key) = if ahead_worker {
+                    // On the worker the slot shows the view when the upload is in
+                    // the queue (`crate::heap_worker::Batch::publish`).
+                    (record.as_ref().map(|(view, _)| view.clone()), None)
+                } else if sync_bake {
+                    match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
+                        Some((view, key)) => (Some(view), Some(key)),
+                        None => (None, None),
+                    }
+                } else {
+                    let view = heap.handle(index).and_then(|handle| {
+                        if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+                    });
+                    (view, None)
+                };
+                let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                let resource = match placed.as_ref().or(view.as_ref()) {
+                    Some(&View::Shader(resource, _)) => Some(resource as This),
+                    _ => None,
+                };
+                let texture = resource.and_then(crate::resource::host_resource);
+                (view, bake_key, placed, resource, texture)
+            });
             let at_once = || {
-                if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
+                if (ahead_worker || late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
                     let _ = host.mirror(index, handle, true);
                 }
             };
-            let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             if crate::residency::upload_refused() {
                 served = false;
                 break;
             }
-            let resource = match placed.as_ref().or(view.as_ref()) {
-                Some(&View::Shader(resource, _)) => resource as This,
-                _ => {
-                    at_once();
-                    host.texture_slot_done(index, write, None);
-                    continue;
-                }
+            let Some(resource) = resource else {
+                at_once();
+                host.texture_slot_done(index, write, None);
+                continue;
             };
-            let texture = crate::resource::host_resource(resource);
-            if crate::residency::upload_refused() {
-                served = false;
-                break;
+            if pool_only && texture.is_none() && crate::resource::title_fills(resource) {
+                refused += 1;
+                if full_card_pass() {
+                    host.texture_slot_held(index, write, frame + most);
+                    if refused > 1024 {
+                        break;
+                    }
+                } else if refused > 256 {
+                    break;
+                }
+                continue;
             }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
@@ -6602,11 +6619,13 @@ impl State {
             let key = table_hash_records(table, &records, &half_slots);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let view_epochs = crate::descriptor::host::view_cache_epochs();
             let same = {
                 let fresh_records = &self.fresh_records;
                 self.fresh_tables.get_mut(&key).filter(|f| {
                     f.table == table
                         && f.n == n
+                        && f.view_epochs == view_epochs
                         && f.half.as_slice() == &*half_slots
                         && fresh_records[f.at..f.at + n as usize] == *records
                 })
@@ -6707,6 +6726,7 @@ impl State {
                     n,
                     at,
                     first,
+                    view_epochs,
                     half: half_slots.to_vec(),
                     epoch: 0,
                     ready: Few::default(),
@@ -8650,6 +8670,8 @@ struct FreshTable {
     n: u32,
     at: usize,
     first: u32,
+    /// Descriptor-view cache epochs at which these dynamic slots were populated.
+    view_epochs: (u64, u64),
     /// Descriptor indices within the table shown as unsigned 16-bit twins
     /// (`HostShader::half_views`), so shaders with different half-view sets do
     /// not share dynamic slots.
@@ -9199,7 +9221,7 @@ mod record_hash_tests {
         state.fresh_records.extend((0..2).map(|k| record(table, k)));
         state.fresh_tables.insert(
             key,
-            FreshTable { table, n: 2, at, first: 42, half: Vec::new(), epoch: 0, ready: Few::default() },
+            FreshTable { table, n: 2, at, first: 42, view_epochs: (0, 0), half: Vec::new(), epoch: 0, ready: Few::default() },
         );
         let matches = |state: &State, key: u64, table: u64, n: u32| {
             state.fresh_tables.get(&key).is_some_and(|f| {
@@ -9269,7 +9291,7 @@ mod record_hash_tests {
             state.fresh_records.push([k as u32, 1, 2]);
             state.fresh_tables.insert(
                 k,
-                FreshTable { table: k, n: 1, at: k as usize, first: k as u32, half: Vec::new(), epoch: 0, ready: Few::default() },
+                FreshTable { table: k, n: 1, at: k as usize, first: k as u32, view_epochs: (0, 0), half: Vec::new(), epoch: 0, ready: Few::default() },
             );
         }
         let cap_tables = state.fresh_tables.capacity();

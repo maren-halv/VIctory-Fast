@@ -925,6 +925,12 @@ pub(crate) struct HostHeap {
     /// Lock-free filter of title slots present in `tlas_srv_slots` so non-TLAS writes never
     /// acquire `tlas_srv_slots`.
     tlas_srv_slot_bits: SparseBits,
+    /// Title slots (`0..count`) mirroring a single-mip placed texture SRV (`slot -> guest_va`)
+    /// eligible for [`crate::resource::relaxed_alias_target`], so target creation/destruction at
+    /// `guest_va` immediately refreshes persistent bindless descriptors instead of leaving them
+    /// bound to an empty placed texture or a superseded target.
+    placed_target_slots: Mutex<std::collections::HashMap<u32, u64>>,
+    placed_target_slot_bits: SparseBits,
     /// Runs of raw-memory copy UAVs grow geometrically. Older reservations
     /// stay valid until this heap is destroyed because recorded command lists
     /// still use their base.
@@ -2344,6 +2350,20 @@ fn tlas_srv_guest_va(view: &View) -> Option<u64> {
     }
 }
 
+/// Returns the guest VA of a single-mip placed texture SRV eligible for
+/// [`crate::resource::relaxed_alias_target`].
+#[inline]
+fn placed_target_va(view: &View) -> Option<u64> {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Placed(false, r, d) if r[0] != BUFFER && (r[7] >> 16) == 1 => {
+            let va = u64::from(d[10]) | (u64::from(d[11]) << 32);
+            (va != 0).then_some(va)
+        }
+        _ => None,
+    }
+}
+
 /// Resolves the mirror (cull-enabled) TLAS GPU VA for `guest_tlas_va` stored in
 /// the HostHeap twin slot (`self.raw + index`) for 2-pass hardware
 /// `FrontBackTrack` (`ARCH-13`).
@@ -2749,6 +2769,8 @@ impl HostHeap {
             tlas_stride_slots: Mutex::new(std::collections::HashMap::new()),
             tlas_srv_slots: Mutex::new(std::collections::HashMap::new()),
             tlas_srv_slot_bits: SparseBits::new(if sampler { 0 } else { count as usize }),
+            placed_target_slots: Mutex::new(std::collections::HashMap::new()),
+            placed_target_slot_bits: SparseBits::new(if sampler { 0 } else { count as usize }),
             raw_pages: Mutex::new(None),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -3377,6 +3399,13 @@ impl HostHeap {
         if self.sampler {
             return 0;
         }
+        let mut remade = 0;
+        let deferred = std::mem::take(
+            &mut *PLACED_TARGET_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        for va in deferred {
+            remade += self.invalidate_placed_target_va(va);
+        }
         {
             let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
             if !after.is_empty() {
@@ -3392,13 +3421,12 @@ impl HostHeap {
         }
         let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
         if starts.is_empty() {
-            return 0;
+            return remade;
         }
         let slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
-        let mut remade = 0;
         for slot in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
@@ -3792,6 +3820,7 @@ impl HostHeap {
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         self.note_tlas_srv_slot(index, None);
+        self.note_placed_target_slot(index, None);
         let Some(key) = self.made.get(index) else {
             return;
         };
@@ -4343,6 +4372,89 @@ impl HostHeap {
             invalidated += 1;
         }
         invalidated
+    }
+
+    /// Records or clears persistent single-mip placed texture SRV tracking for
+    /// title slot `index` (`0..count`). Must be called under `self.made.lock(index)`.
+    fn note_placed_target_slot(&self, index: u32, guest_va: Option<u64>) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        match guest_va.filter(|&k| k != 0) {
+            Some(key) => {
+                self.placed_target_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(index, key);
+                self.placed_target_slot_bits.set(index as usize, true);
+            }
+            None => {
+                if self.placed_target_slot_bits.clear_if_set(index as usize) {
+                    self.placed_target_slots
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&index);
+                }
+            }
+        }
+    }
+
+    /// Refreshes every persistent title slot currently mirroring a single-mip
+    /// placed texture SRV at `target_va` when a live target enters or leaves
+    /// `TARGETS_AT` at that address.
+    pub(crate) fn invalidate_placed_target_va(&self, target_va: u64) -> usize {
+        if self.sampler || target_va == 0 {
+            return 0;
+        }
+        let candidates: Vec<u32> = {
+            let slots = self.placed_target_slots.lock().unwrap_or_else(|e| e.into_inner());
+            if slots.is_empty() {
+                return 0;
+            }
+            slots
+                .iter()
+                .filter_map(|(&slot, &va)| (va == target_va).then_some(slot))
+                .collect()
+        };
+        let mut refreshed = 0usize;
+        for slot in candidates {
+            let _held = self.made.lock(slot);
+            let matches = self
+                .placed_target_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&slot)
+                .copied()
+                == Some(target_va);
+            if !matches {
+                continue;
+            }
+            let prev_made = self.made.get(slot).unwrap_or(0);
+            if prev_made == 0 {
+                continue;
+            }
+            self.quick_is(slot, 0);
+            self.made.set(slot, 0);
+            if let Some(view) = view_at(prev_made as u32, (prev_made >> 32) as u32)
+                && placed_target_va(&view) == Some(target_va)
+            {
+                let prev_slot = CURRENT_SLOT.replace(Some(slot));
+                let made = make_twinned_info(&view, self.at(slot), self.twin(slot));
+                CURRENT_SLOT.set(prev_slot);
+                if let Some((kept, _same_twin, is_window)) = made {
+                    self.put(slot);
+                    self.keep_window(slot, kept, is_window);
+                    self.made.set(slot, prev_made);
+                    self.quick_is(slot, prev_made);
+                } else {
+                    null_for(&view, self.at(slot));
+                    self.put(slot);
+                    self.keep_window(slot, None, false);
+                }
+            }
+            refreshed += 1;
+        }
+        refreshed
     }
 
     /// Gives back `n` dynamic slots from `first` (an index [`dynamic`]
@@ -5989,6 +6101,7 @@ impl HostHeap {
                         if shown != 0 {
                             self.quick_is(index, 0);
                             self.note_tlas_srv_slot(index, None);
+                            self.note_placed_target_slot(index, None);
                             if !self.queue_cached_null(index, 0, &mut copy_batch) {
                                 let s0 = stage.slot(stage_used);
                                 stage_used += 1;
@@ -6101,6 +6214,7 @@ impl HostHeap {
                                     index,
                                     is_tlas_srv(&view).then(|| tlas_srv_guest_va(&view)).flatten(),
                                 );
+                                self.note_placed_target_slot(index, placed_target_va(&view));
                                 direct_copy = sc;
                                 made_now = true;
                                 publish.push((index, key, kept, true, is_window));
@@ -6111,6 +6225,10 @@ impl HostHeap {
                                     (!later && is_tlas_srv(&view))
                                         .then(|| tlas_srv_guest_va(&view))
                                         .flatten(),
+                                );
+                                self.note_placed_target_slot(
+                                    index,
+                                    (!later).then(|| placed_target_va(&view)).flatten(),
                                 );
                                 let mut tlas_null_src = None;
                                 if let Some(kind) = cached_null_kind(&view)
@@ -6197,6 +6315,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.note_tlas_srv_slot(index, None);
+                self.note_placed_target_slot(index, None);
                 self.make_null(index);
                 let _ = self.note_buffer_inner(index, None, false, record_change, false);
             } else if for_draw {
@@ -6312,6 +6431,7 @@ impl HostHeap {
                 None
             };
             self.note_tlas_srv_slot(index, tlas_va);
+            self.note_placed_target_slot(index, (!later).then(|| placed_target_va(&view)).flatten());
             if kept.is_some() || shown != 0 {
                 self.keep_window(index, kept.flatten(), is_window);
             }
@@ -8248,6 +8368,20 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
     }
 }
 
+/// Returns the underlying host-written target resource when `view` is a placed
+/// texture SRV redirected via D3D12 relaxed format casting.
+pub(crate) fn placed_relaxed_target(view: &View) -> Option<usize> {
+    const BUFFER: u32 = 1;
+    let View::Placed(false, resource, desc) = view else {
+        return None;
+    };
+    if resource[0] == BUFFER {
+        return None;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    crate::resource::relaxed_alias_target(address, resource, desc[0]).map(|r| r as usize)
+}
+
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use). When a live
 /// host-written texture at `address` supports D3D12 relaxed format casting to
@@ -9954,6 +10088,43 @@ pub(crate) fn invalidate_tlas_va(guest_tlas_va: u64) {
             && let Some(Some(host_heap)) = heap.host.get()
         {
             host_heap.invalidate_tlas_va(key);
+        }
+    }
+}
+
+static PLACED_TARGET_DEFERRED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Invalidates cached `ListViews::textures` entries and refreshes persistent
+/// `HostHeap` single-mip placed-texture SRV slots at `target_va` whenever a
+/// host-written target enters or leaves `TARGETS_AT`.
+pub(crate) fn invalidate_placed_target_va(target_va: u64) {
+    if target_va == 0 {
+        return;
+    }
+    bump_view_cache_epoch();
+    // Avoid self-deadlock if `Resource::drop` runs from `Held` inside `make_twinned_info`.
+    if CURRENT_SLOT.get().is_some() {
+        PLACED_TARGET_DEFERRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(target_va);
+        return;
+    }
+    let mut vas = std::mem::take(
+        &mut *PLACED_TARGET_DEFERRED.lock().unwrap_or_else(|e| e.into_inner()),
+    );
+    vas.push(target_va);
+    let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes the
+        // `SHADER_HEAPS` write lock; we hold the read lock here.
+        let heap = unsafe { &*(at as *const super::Heap) };
+        if !heap.samplers()
+            && let Some(Some(host_heap)) = heap.host.get()
+        {
+            for &va in &vas {
+                host_heap.invalidate_placed_target_va(va);
+            }
         }
     }
 }

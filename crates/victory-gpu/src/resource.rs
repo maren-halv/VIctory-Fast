@@ -2347,11 +2347,15 @@ pub(crate) fn relaxed_alias_target(
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let whole = alias_copy_whole();
+    // Whole-resource state tracking (`ALL_SUBRESOURCES`) cannot keep mip N in
+    // SRV state while a prefilter pass writes mip N+1 via UAV on the same host
+    // resource (e.g. `CS_ScreenProbes_PrefilterRadianceMips`); multi-mip
+    // aliases stay on the separate alias-copy target.
     let one = |d: &ResourceDesc| {
         d.dimension != BUFFER
-            && d.mip_levels >= 1
+            && d.mip_levels == 1
             && d.depth_or_array_size >= 1
-            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
+            && (whole || d.depth_or_array_size == 1)
             && d.sample_count <= 1
     };
     if !fills(&d) || !one(&d) {
@@ -2700,7 +2704,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // the card was full read black to the end. Out of room is not a
             // refusal: the texture is made on a later use.
             Err(NoTexture::ForNow) => {
-                r.host.no_room.store(crate::host::moment().max(1), Relaxed);
+                if !crate::pool::existing_only() {
+                    r.host.no_room.store(crate::host::moment().max(1), Relaxed);
+                }
                 NOT_MADE_FOR_NOW.fetch_add(1, Relaxed);
                 return None;
             }
@@ -4701,6 +4707,9 @@ fn host_texture_as(
         });
         return Ok((t, &[], false, tag));
     }
+    if !reserved && fills(desc) && crate::pool::existing_only() {
+        return Err(NoTexture::ForNow);
+    }
     let mut texture: Option<ID3D12Resource> = None;
     let mut castable: &'static [windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT] = &[];
     let mut initial_common = false;
@@ -4976,13 +4985,19 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
-            let entry = targets.entry(resource.data() as u64).or_default();
-            if entry.is_empty() {
-                TARGETS_COUNT.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+            let target_va = resource.data() as u64;
+            {
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
+                let entry = targets.entry(target_va).or_default();
+                if entry.is_empty() {
+                    TARGETS_COUNT.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                entry.push(at);
+                TARGETS_EPOCH.0.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
-            entry.push(at);
-            TARGETS_EPOCH.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+            if desc.mip_levels == 1 && target_va != 0 && relaxed_cast_enabled() {
+                crate::descriptor::host::invalidate_placed_target_va(target_va);
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -5009,14 +5024,27 @@ impl Drop for Resource {
             active_targets_remove(address);
             clamped_remove(address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if let Some(all) = targets.get_mut(&at) {
-                    all.retain(|&t| t != address);
-                    if all.is_empty() {
-                        targets.remove(&at);
-                        TARGETS_COUNT.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                let removed = {
+                    let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(all) = targets.get_mut(&at) {
+                        let before = all.len();
+                        all.retain(|&t| t != address);
+                        let changed = all.len() != before;
+                        if all.is_empty() {
+                            targets.remove(&at);
+                            TARGETS_COUNT.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                        }
+                        if changed {
+                            TARGETS_EPOCH.0.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
+                        changed
+                    } else {
+                        false
                     }
+                };
+                if removed && self.desc.mip_levels == 1 && at != 0 && relaxed_cast_enabled() {
+                    crate::descriptor::host::invalidate_placed_target_va(at);
                 }
             }
         }
@@ -7385,10 +7413,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         };
         assert_eq!(floats, [1.0, 0.5, 2.0, 1.0]);
 
-        // Verify Victory's `Resource` + `relaxed_alias_target` path end-to-end.
+        // Verify Victory's `Resource` + `relaxed_alias_target` path end-to-end:
+        // single-mip R32_UINT UAV textures redirect; multi-mip ones decline so
+        // prefilter passes reading mip N while writing mip N+1 avoid hazards.
         let null = std::ptr::null();
         let mut src_res = null;
-        let mut src_desc = texture(64, 64, 42, 2);
+        let mut src_desc = texture(64, 64, 42, 1);
         src_desc.flags = 4; // ALLOW_UNORDERED_ACCESS
         assert_eq!(
             create_committed(
@@ -7417,6 +7447,30 @@ void main(uint3 id : SV_DispatchThreadID) {
             assert_eq!(relaxed_alias_target(addr, &placed_words, 28), None);
         }
         assert_eq!(slot::<Release>(src_res, 0x10)(src_res), 0);
+
+        let mut mip_res = null;
+        let mut mip_desc = texture(64, 64, 42, 4);
+        mip_desc.flags = 4;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &mip_desc,
+                0x8,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut mip_res,
+            ),
+            S_OK
+        );
+        if relaxed_cast_enabled() {
+            let addr = resource(mip_res).data() as u64;
+            let placed_desc = ResourceDesc { format: 67, flags: 0, ..mip_desc };
+            let placed_words: [u32; 14] = unsafe { std::mem::transmute(placed_desc) };
+            assert_eq!(relaxed_alias_target(addr, &placed_words, 67), None);
+        }
+        assert_eq!(slot::<Release>(mip_res, 0x10)(mip_res), 0);
     }
 
     #[cfg(windows)]
